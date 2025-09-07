@@ -1,0 +1,605 @@
+# End-to-end live verification script for Refract on Linux.
+#
+# Run inside an isolated network namespace with a veth pair (never attach to a host NIC):
+#   sudo nsenter --net=/var/run/netns/refract_test \
+#     mix run examples/live_verify.exs --ifname veth0 --peer-ip 192.0.2.2
+
+alias Refract.Compiler
+alias Refract.Link
+alias Refract.Map, as: BpfMap
+alias Refract.Server
+alias Refract.Telemetry
+
+{opts, _, _} =
+  OptionParser.parse(System.argv(),
+    strict: [ifname: :string, peer_ip: :string, vmlinux_dir: :string]
+  )
+
+ifname = Keyword.get(opts, :ifname, "veth0")
+peer_ip = Keyword.get(opts, :peer_ip, "192.0.2.2")
+vmlinux_dir = Keyword.get(opts, :vmlinux_dir)
+compile_opts = if vmlinux_dir, do: [vmlinux_dir: vmlinux_dir], else: []
+
+defmodule LiveVerifyHelpers do
+  def assert!(true, _msg), do: :ok
+  def assert!(false, msg), do: raise("ASSERTION FAILED: #{msg}")
+
+  def ping!(peer_ip, count) do
+    {out, status} =
+      System.cmd("ping", ["-c", Integer.to_string(count), "-i", "0.01", "-W", "2", peer_ip],
+        stderr_to_stdout: true
+      )
+
+    if status != 0 do
+      raise("ping failed (exit #{status}): #{out}")
+    end
+
+    :ok
+  end
+
+  def decode_stats(<<packets::little-64, bytes::little-64, version::little-32, tag::little-32>>) do
+    %{packets: packets, bytes: bytes, version: version, tag: tag}
+  end
+
+  def decode_event(
+        <<seq::little-64, ts_ns::little-64, pkt_len::little-32, version::little-32, tag::little-32,
+          _pad::little-32>>
+      ) do
+    %{seq: seq, ts_ns: ts_ns, pkt_len: pkt_len, version: version, tag: tag}
+  end
+
+  def collect_events(tag, min_count, timeout_ms \\ 2_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_collect(tag, min_count, deadline, [])
+  end
+
+  defp do_collect(tag, min_count, deadline, acc) do
+    if length(acc) >= min_count do
+      drain_remaining(tag, acc)
+    else
+      rem_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      receive do
+        {^tag, batch} ->
+          do_collect(tag, min_count, deadline, acc ++ batch)
+      after
+        rem_ms -> acc
+      end
+    end
+  end
+
+  defp drain_remaining(tag, acc) do
+    receive do
+      {^tag, batch} -> drain_remaining(tag, acc ++ batch)
+    after
+      50 -> acc
+    end
+  end
+
+  def gc_and_settle do
+    for p <- Process.list(), do: :erlang.garbage_collect(p)
+    Process.sleep(150)
+    for p <- Process.list(), do: :erlang.garbage_collect(p)
+    Process.sleep(100)
+  end
+
+  def open_fd_count do
+    "/proc/self/fd" |> File.ls!() |> length()
+  end
+
+  def xdp_c_source(version, tag_hex) do
+    """
+    #include "vmlinux.h"
+    #include <bpf/bpf_helpers.h>
+
+    struct pkt_stats {
+        __u64 packets;
+        __u64 bytes;
+        __u32 version;
+        __u32 tag;
+    };
+
+    struct pkt_event {
+        __u64 seq;
+        __u64 ts_ns;
+        __u32 pkt_len;
+        __u32 version;
+        __u32 tag;
+        __u32 pad;
+    };
+
+    struct {
+        __uint(type, BPF_MAP_TYPE_ARRAY);
+        __uint(max_entries, 4);
+        __type(key, __u32);
+        __type(value, struct pkt_stats);
+    } stats_map SEC(".maps");
+
+    struct {
+        __uint(type, BPF_MAP_TYPE_RINGBUF);
+        __uint(max_entries, 262144);
+    } events_rb SEC(".maps");
+
+    SEC("xdp")
+    int xdp_monitor(struct xdp_md *ctx) {
+        __u32 key0 = 0;
+        __u32 key_ver = #{version};
+        __u32 pkt_len = (__u32)((unsigned long)ctx->data_end - (unsigned long)ctx->data);
+
+        struct pkt_stats *s0 = bpf_map_lookup_elem(&stats_map, &key0);
+        __u64 seq = 0;
+        if (s0) {
+            seq = __sync_add_and_fetch(&s0->packets, 1);
+            __sync_fetch_and_add(&s0->bytes, pkt_len);
+            s0->version = #{version};
+            s0->tag = #{tag_hex};
+        }
+
+        struct pkt_stats *sv = bpf_map_lookup_elem(&stats_map, &key_ver);
+        if (sv) {
+            __sync_fetch_and_add(&sv->packets, 1);
+            __sync_fetch_and_add(&sv->bytes, pkt_len);
+            sv->version = #{version};
+            sv->tag = #{tag_hex};
+        }
+
+        struct pkt_event *ev = bpf_ringbuf_reserve(&events_rb, sizeof(*ev), 0);
+        if (ev) {
+            ev->seq = seq;
+            ev->ts_ns = bpf_ktime_get_ns();
+            ev->pkt_len = pkt_len;
+            ev->version = #{version};
+            ev->tag = #{tag_hex};
+            ev->pad = 0;
+            bpf_ringbuf_submit(ev, 0);
+        }
+
+        return XDP_PASS;
+    }
+
+    char LICENSE[] SEC("license") = "GPL";
+    """
+  end
+
+  def invalid_xdp_c_source do
+    """
+    #include "vmlinux.h"
+    #include <bpf/bpf_helpers.h>
+
+    SEC("xdp")
+    int xdp_invalid(struct xdp_md *ctx) {
+        /* Deliberate unguarded packet dereference rejected by Linux BPF verifier */
+        volatile __u8 *ptr = (__u8 *)(unsigned long)ctx->data;
+        return ptr[1024] == 42 ? XDP_DROP : XDP_PASS;
+    }
+
+    char LICENSE[] SEC("license") = "GPL";
+    """
+  end
+
+  def tcx_c_source do
+    """
+    #include "vmlinux.h"
+    #include <bpf/bpf_helpers.h>
+
+    SEC("tcx/ingress")
+    int tcx_pass_ingress(struct __sk_buff *skb) {
+        (void)skb;
+        return 0;
+    }
+
+    char LICENSE[] SEC("license") = "GPL";
+    """
+  end
+
+  def tracepoint_c_source do
+    """
+    #include "vmlinux.h"
+    #include <bpf/bpf_helpers.h>
+
+    struct {
+        __uint(type, BPF_MAP_TYPE_ARRAY);
+        __uint(max_entries, 1);
+        __type(key, __u32);
+        __type(value, __u64);
+    } tp_cnt SEC(".maps");
+
+    SEC("tracepoint/raw_syscalls/sys_enter")
+    int tp_sys_enter(void *ctx) {
+        (void)ctx;
+        __u32 k = 0;
+        __u64 *v = bpf_map_lookup_elem(&tp_cnt, &k);
+        if (v) __sync_fetch_and_add(v, 1);
+        return 0;
+    }
+
+    char LICENSE[] SEC("license") = "GPL";
+    """
+  end
+end
+
+alias LiveVerifyHelpers, as: H
+
+IO.puts("=== Refract Live Verification (ifname=#{ifname}, peer_ip=#{peer_ip}) ===")
+
+# Ensure vmlinux.h is dumped once and timed
+t_vm0 = System.monotonic_time(:microsecond)
+{:ok, vm_dir} = Compiler.C.ensure_vmlinux_h(compile_opts)
+t_vm_ms = (System.monotonic_time(:microsecond) - t_vm0) / 1000.0
+compile_opts = Keyword.put(compile_opts, :vmlinux_dir, vm_dir)
+IO.puts("vmlinux.h ready in #{Float.round(t_vm_ms, 2)} ms (#{vm_dir})")
+
+# ---------------------------------------------------------------------------
+# PROOF 1: Live C CO-RE Compile -> bpf_object__open_mem -> XDP Attach on veth
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 1: Live C CO-RE Compile -> open_mem -> XDP Attach ---")
+v1_src = H.xdp_c_source(1, "0x11111111")
+{:ok, v1_elf, v1_compile_us} = Refract.compile_c_timed(v1_src, compile_opts)
+
+t_load0 = System.monotonic_time(:microsecond)
+
+{:ok, srv} =
+  Refract.attach(
+    v1_elf,
+    {:xdp, ifname},
+    program: "xdp_monitor",
+    ringbuf_map: "events_rb",
+    on_event: {self(), :rb_events},
+    enable_stats: true,
+    compile_opts: compile_opts
+  )
+
+v1_load_attach_us = System.monotonic_time(:microsecond) - t_load0
+
+H.ping!(peer_ip, 20)
+v1_raw_events = H.collect_events(:rb_events, 20)
+v1_events = Enum.map(v1_raw_events, &H.decode_event/1)
+
+{:ok, s0_bin} = Server.map_lookup(srv, "stats_map", <<0::little-32>>)
+v1_stats = H.decode_stats(s0_bin)
+{:ok, status1} = Refract.status(srv)
+
+IO.puts(
+  "v1 compile=#{Float.round(v1_compile_us / 1000.0, 2)} ms (#{byte_size(v1_elf)} B ELF), " <>
+    "load+attach=#{Float.round(v1_load_attach_us / 1000.0, 2)} ms"
+)
+
+IO.puts(
+  "v1 stats: packets=#{v1_stats.packets} bytes=#{v1_stats.bytes} version=#{v1_stats.version} " <>
+    "ringbuf_events=#{length(v1_events)} prog_id=#{status1.program.id} link_id=#{status1.link.id}"
+)
+
+H.assert!(v1_stats.packets >= 20, "expected >= 20 v1 packets, got #{v1_stats.packets}")
+H.assert!(v1_stats.version == 1, "expected version 1")
+H.assert!(length(v1_events) == v1_stats.packets, "ringbuf event count must equal packet counter")
+H.assert!(Enum.all?(v1_events, &(&1.version == 1)), "all v1 ringbuf events must carry version=1")
+IO.puts("PROOF 1: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 2: Zero-Polling enif_select RingBuf Streaming
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 2: Zero-Polling enif_select RingBuf Streaming ---")
+wakeups_before_idle = status1.select_wakeups
+Process.sleep(150)
+{:ok, status_after_idle} = Refract.status(srv)
+idle_delta = status_after_idle.select_wakeups - wakeups_before_idle
+
+# Send a single UDP probe (triggers immediate peer ICMP unreachable reply with zero subprocess spawn)
+{:ok, udp_sock} = :gen_udp.open(0, [:binary])
+{:ok, peer_tuple} = :inet.parse_address(String.to_charlist(peer_ip))
+t_pkt0 = System.monotonic_time(:microsecond)
+:ok = :gen_udp.send(udp_sock, peer_tuple, 54_321, "refract_probe")
+
+single_ev =
+  receive do
+    {:rb_events, batch} -> batch
+  after
+    2_000 -> []
+  end
+
+single_wake_us = System.monotonic_time(:microsecond) - t_pkt0
+:gen_udp.close(udp_sock)
+{:ok, status_single} = Refract.status(srv)
+
+IO.puts(
+  "select_wakeups=#{status_single.select_wakeups} idle_150ms_delta=#{idle_delta} " <>
+    "last_wake_drain_us=#{status_single.last_wake_drain_us} udp_to_elixir_select_us=#{single_wake_us} " <>
+    "events_received=#{status_single.events_received}"
+)
+
+H.assert!(status_single.ringbuf_active == true, "ringbuf must be active")
+H.assert!(status_single.select_wakeups > 0, "expected >0 enif_select wakeups")
+H.assert!(idle_delta == 0, "expected 0 wakeups during 150ms idle (zero polling!)")
+H.assert!(length(single_ev) >= 1, "expected single packet event via enif_select")
+IO.puts("PROOF 2: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 3: State-Preserving Atomic Hot-Swap (bpf_map__reuse_fd + BPF_LINK_UPDATE)
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 3: State-Preserving Atomic Hot-Swap ---")
+{:ok, pre_swap_bin} = Server.map_lookup(srv, "stats_map", <<0::little-32>>)
+pre_swap_stats = H.decode_stats(pre_swap_bin)
+{:ok, pre_status} = Refract.status(srv)
+
+v2_src = H.xdp_c_source(2, "0xCAFE2222")
+{:ok, swap_meta} = Refract.hot_swap(srv, {:c_source, v2_src})
+
+H.ping!(peer_ip, 20)
+v2_raw_events = H.collect_events(:rb_events, 20)
+v2_events = Enum.map(v2_raw_events, &H.decode_event/1)
+
+{:ok, post_swap_bin} = Server.map_lookup(srv, "stats_map", <<0::little-32>>)
+post_swap_stats = H.decode_stats(post_swap_bin)
+{:ok, post_status} = Refract.status(srv)
+
+IO.puts(
+  "hot_swap: compile=#{Float.round(swap_meta.compile_us / 1000.0, 2)} ms, " <>
+    "open+load+swap=#{Float.round(swap_meta.swap_us / 1000.0, 2)} ms, " <>
+    "link_update=#{swap_meta.link_update_us} us, " <>
+    "total=#{Float.round(swap_meta.total_us / 1000.0, 2)} ms, " <>
+    "reused_maps=#{inspect(swap_meta.reused_maps)}"
+)
+
+IO.puts(
+  "link_id: #{pre_status.link.id} -> #{post_status.link.id} (SAME), " <>
+    "prog_id: #{swap_meta.old_prog_id} -> #{swap_meta.new_prog_id} (NEW), " <>
+    "packets: #{pre_swap_stats.packets} -> #{post_swap_stats.packets} (CONTINUOUS), " <>
+    "v2_events=#{length(v2_events)}"
+)
+
+H.assert!(post_status.link.id == pre_status.link.id, "link_id must stay identical on hot_swap")
+H.assert!(swap_meta.new_prog_id != swap_meta.old_prog_id, "prog_id must change on hot_swap")
+H.assert!("stats_map" in swap_meta.reused_maps, "stats_map must be reused")
+H.assert!("events_rb" in swap_meta.reused_maps, "events_rb must be reused")
+
+H.assert!(
+  post_swap_stats.packets >= pre_swap_stats.packets + 20,
+  "counter must continue monotonically across hot_swap"
+)
+
+H.assert!(post_swap_stats.version == 2, "stats version must be updated to 2")
+H.assert!(post_swap_stats.tag == 0xCAFE2222, "stats tag must be updated to 0xCAFE2222")
+H.assert!(Enum.all?(v2_events, &(&1.version == 2)), "all post-swap events must have version=2")
+
+H.assert!(
+  post_status.events_received == post_swap_stats.packets,
+  "total drained ringbuf events (#{post_status.events_received}) must match continuous packet count (#{post_swap_stats.packets})"
+)
+
+# Verify transactional rollback when hot_swap target fails verifier
+{:error, {rollback_errno, rollback_log}} =
+  Refract.hot_swap(srv, {:c_source, H.invalid_xdp_c_source()})
+
+{:ok, after_bad_swap} = Refract.status(srv)
+H.assert!(rollback_errno == :eacces, "bad hot_swap should fail with :eacces, got #{inspect(rollback_errno)}")
+H.assert!(byte_size(rollback_log) > 20, "verifier log must be non-empty")
+H.assert!(after_bad_swap.program.id == swap_meta.new_prog_id, "failed hot_swap must keep active v2 prog")
+IO.puts("Transactional bad-program hot_swap rollback: PASS (errno=#{rollback_errno}, log=#{byte_size(rollback_log)} B)")
+IO.puts("PROOF 3: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 4: bpftool-Parity Live Telemetry + Batch Map Read + Verifier Error + TCX
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 4: bpftool-Parity Telemetry + Batch Map + Verifier Capture + TCX ---")
+{:ok, st4} = Refract.status(srv)
+prog = st4.program
+{:ok, prog_by_id} = Telemetry.prog_info_by_id(prog.id)
+{:ok, all_prog_ids} = Refract.list_progs()
+{:ok, all_link_ids} = Refract.list_links()
+{:ok, all_map_ids} = Refract.list_maps()
+
+IO.puts(
+  "NIF prog_info: id=#{prog.id} name=#{prog.name} type=#{prog.type} tag=#{prog.tag} " <>
+    "run_cnt=#{prog.run_cnt} run_time_ns=#{prog.run_time_ns} verified_insns=#{prog.verified_insns} " <>
+    "xlated=#{prog.xlated_prog_len}B jited=#{prog.jited_prog_len}B btf_id=#{prog.btf_id} " <>
+    "map_ids=#{inspect(prog.map_ids)}"
+)
+
+H.assert!(prog.run_cnt >= 20, "expected run_cnt >= 20, got #{prog.run_cnt}")
+H.assert!(prog.run_time_ns > 0, "expected run_time_ns > 0")
+H.assert!(prog.verified_insns > 0, "expected verified_insns > 0")
+H.assert!(prog.xlated_prog_len > 0 and prog.jited_prog_len > 0, "expected non-zero xlated/jited")
+H.assert!(byte_size(prog.tag) == 16, "expected 16-char hex tag")
+H.assert!(length(prog.map_ids) >= 2, "expected >= 2 map_ids")
+H.assert!(prog_by_id.id == prog.id and prog_by_id.tag == prog.tag, "prog_info_by_id parity")
+H.assert!(prog.id in all_prog_ids, "prog_id in list_progs")
+H.assert!(st4.link.id in all_link_ids, "link_id in list_links")
+H.assert!(Enum.all?(prog.map_ids, &(&1 in all_map_ids)), "map_ids in list_maps")
+
+# Cross-check exact id, tag, run_cnt against bpftool -j
+{bpftool_json, 0} = System.cmd("bpftool", ["prog", "show", "id", Integer.to_string(prog.id), "-j"])
+IO.puts("bpftool -j: #{String.trim(bpftool_json)}")
+H.assert!(String.contains?(bpftool_json, "\"id\":#{prog.id}"), "bpftool id mismatch")
+H.assert!(String.contains?(bpftool_json, "\"tag\":\"#{prog.tag}\""), "bpftool tag mismatch")
+H.assert!(String.contains?(bpftool_json, "\"run_cnt\":#{prog.run_cnt}"), "bpftool run_cnt mismatch")
+
+# Batch map lookup across stats_map (4 array slots, batch_size=2 to force multi-batch pagination)
+{:ok, batch_entries} = Server.map_lookup_batch(srv, "stats_map", 2, 16)
+{:ok, fresh_s0_bin} = Server.map_lookup(srv, "stats_map", <<0::little-32>>)
+fresh_s0 = H.decode_stats(fresh_s0_bin)
+
+decoded_batch =
+  Enum.map(batch_entries, fn {<<k::little-32>>, v} -> {k, H.decode_stats(v)} end)
+
+IO.puts("map_lookup_batch (batch_size=2): #{inspect(decoded_batch)}")
+H.assert!(length(decoded_batch) == 4, "expected 4 array entries from map_lookup_batch")
+{0, batch_s0} = Enum.find(decoded_batch, fn {k, _} -> k == 0 end)
+H.assert!(batch_s0.packets == fresh_s0.packets, "batch entry 0 must match fresh map_lookup")
+
+# Verifier error capture directly via Refract.open_mem + Refract.load
+{:ok, bad_elf} = Refract.compile_c(H.invalid_xdp_c_source(), compile_opts)
+{:ok, %{object: bad_obj}} = Refract.open_mem(bad_elf, %{object_name: "bad_xdp"})
+{:error, {bad_errno, bad_log}} = Refract.load(bad_obj)
+:ok = Refract.close(bad_obj)
+
+first_err_line =
+  bad_log
+  |> String.split("\n")
+  |> Enum.find(&String.contains?(&1, "invalid"))
+  |> Kernel.||(String.slice(bad_log, 0, 140))
+
+IO.puts("Verifier rejection captured cleanly: errno=#{bad_errno}, excerpt=#{inspect(first_err_line)}")
+H.assert!(bad_errno == :eacces, "expected :eacces on invalid BPF load, got #{inspect(bad_errno)}")
+H.assert!(byte_size(bad_log) > 20, "expected kernel verifier diagnostic string")
+
+# TCX ingress attach + link destroy check on isolated veth
+{:ok, tcx_elf} = Refract.compile_c(H.tcx_c_source(), compile_opts)
+{:ok, %{object: tcx_obj}} = Refract.open_mem(tcx_elf, %{object_name: "tcx_probe"})
+:ok = Refract.load(tcx_obj)
+{:ok, tcx_link} = Link.attach_tcx(tcx_obj, "tcx_pass_ingress", ifname, :ingress)
+{:ok, tcx_linfo} = Link.info(tcx_link)
+:ok = Link.destroy(tcx_link)
+:ok = Refract.close(tcx_obj)
+IO.puts("TCX ingress attach+destroy: link_id=#{tcx_linfo.id} type=#{tcx_linfo.type} -> PASS")
+H.assert!(tcx_linfo.type == :tcx, "expected :tcx link type")
+IO.puts("PROOF 4: PASS")
+
+# Stop C XDP server before Proof 5 attaches Pure-Elixir XDP program to veth0
+:ok = Refract.stop(srv)
+
+# ---------------------------------------------------------------------------
+# PROOF 5: Pure-Elixir Zero-clang Live Compile + Pure->Pure Atomic Hot-Swap
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 5: Pure-Elixir Zero-clang Compile -> Linux Verifier + Pure->Pure Swap ---")
+{:ok, pure_elf_v1, pure_compile_v1_us} =
+  Compiler.Pure.xdp_packet_counter(name: "pure_xdp_cnt", map_name: "pkt_cnt", max_entries: 1)
+
+t_pload0 = System.monotonic_time(:microsecond)
+
+{:ok, pure_srv} =
+  Refract.attach(
+    pure_elf_v1,
+    {:xdp, ifname},
+    program: "pure_xdp_cnt",
+    enable_stats: true
+  )
+
+pure_load_us = System.monotonic_time(:microsecond) - t_pload0
+
+H.ping!(peer_ip, 5)
+{:ok, <<pure_cnt_v1::little-64>>} = Server.map_lookup(pure_srv, "pkt_cnt", <<0::little-32>>)
+{:ok, pure_st_v1} = Refract.status(pure_srv)
+
+# Pure->Pure atomic hot-swap preserving pkt_cnt
+{:ok, pure_elf_v2, pure_compile_v2_us} =
+  Compiler.Pure.xdp_packet_counter(name: "pure_xdp_cnt_v2", map_name: "pkt_cnt", max_entries: 1)
+
+{:ok, pure_swap_meta} = Refract.hot_swap(pure_srv, pure_elf_v2)
+
+H.ping!(peer_ip, 5)
+{:ok, <<pure_cnt_v2::little-64>>} = Server.map_lookup(pure_srv, "pkt_cnt", <<0::little-32>>)
+{:ok, pure_st_v2} = Refract.status(pure_srv)
+
+IO.puts(
+  "Pure-Elixir (ZERO clang): v1_compile=#{Float.round(pure_compile_v1_us / 1000.0, 3)} ms " <>
+    "(#{pure_compile_v1_us} us, #{byte_size(pure_elf_v1)} B ELF), " <>
+    "v2_compile=#{pure_compile_v2_us} us, " <>
+    "load+attach=#{Float.round(pure_load_us / 1000.0, 2)} ms"
+)
+
+IO.puts(
+  "Pure-Elixir live kernel stats: v1_id=#{pure_st_v1.program.id} -> v2_id=#{pure_st_v2.program.id} " <>
+    "(link_id=#{pure_st_v1.link.id} -> #{pure_st_v2.link.id}, swap=#{pure_swap_meta.swap_us} us, " <>
+    "link_update=#{pure_swap_meta.link_update_us} us, reused=#{inspect(pure_swap_meta.reused_maps)}), " <>
+    "verified_insns=#{pure_st_v2.program.verified_insns} xlated=#{pure_st_v2.program.xlated_prog_len}B " <>
+    "jited=#{pure_st_v2.program.jited_prog_len}B btf_id=#{pure_st_v2.program.btf_id} " <>
+    "pkt_cnt[0]: #{pure_cnt_v1} -> #{pure_cnt_v2}"
+)
+
+H.assert!(pure_compile_v1_us < 10_000, "pure Elixir compile must be < 10 ms")
+H.assert!(pure_cnt_v1 >= 5, "expected pure-Elixir v1 pkt_cnt >= 5, got #{pure_cnt_v1}")
+H.assert!(pure_cnt_v2 >= pure_cnt_v1 + 5, "expected continuous pkt_cnt across Pure->Pure hot_swap")
+H.assert!(pure_st_v2.link.id == pure_st_v1.link.id, "link_id must stay identical on Pure->Pure swap")
+H.assert!(pure_st_v2.program.id != pure_st_v1.program.id, "prog_id must change on Pure->Pure swap")
+H.assert!("pkt_cnt" in pure_swap_meta.reused_maps, "pkt_cnt must be reused on Pure->Pure swap")
+H.assert!(pure_st_v2.program.run_cnt >= 5, "expected pure-Elixir v2 run_cnt >= 5")
+H.assert!(pure_st_v2.program.btf_id > 0, "expected valid kernel btf_id for pure-Elixir BTF")
+:ok = Refract.stop(pure_srv)
+IO.puts("PROOF 5: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 6: Tracepoint bpf_link__destroy + OTP Process.exit(:kill) + FD Audit
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 6: Tracepoint link_destroy + OTP :kill Crash Cleanup + FD Audit ---")
+
+# 6A: Live tracepoint attach -> bpf_link__destroy (verifies no :eafnosupport)
+{:ok, tp_elf} = Refract.compile_c(H.tracepoint_c_source(), compile_opts)
+{:ok, %{object: tp_obj}} = Refract.open_mem(tp_elf, %{object_name: "tp_test"})
+:ok = Refract.load(tp_obj)
+{:ok, tp_stats_guard} = Refract.enable_stats()
+{:ok, tp_link} = Link.attach_tracepoint(tp_obj, "tp_sys_enter", "raw_syscalls", "sys_enter")
+{:ok, tp_linfo} = Link.info(tp_link)
+_ = File.stat("/proc/self")
+{:ok, <<tp_calls::little-64>>} = BpfMap.lookup(tp_obj, "tp_cnt", <<0::little-32>>)
+{:ok, tp_pinfo} = Telemetry.prog_info(tp_obj, "tp_sys_enter")
+destroy_res = Link.destroy(tp_link)
+{:ok, links_after_tp_destroy} = Refract.list_links()
+:ok = Refract.close(tp_obj)
+:ok = Refract.disable_stats(tp_stats_guard)
+
+IO.puts(
+  "Tracepoint raw_syscalls/sys_enter: link_id=#{tp_linfo.id} type=#{tp_linfo.type} " <>
+    "tp_cnt=#{tp_calls} run_cnt=#{tp_pinfo.run_cnt} link_destroy=#{inspect(destroy_res)}"
+)
+
+H.assert!(destroy_res == :ok, "tracepoint link_destroy must return :ok, got #{inspect(destroy_res)}")
+H.assert!(tp_calls > 0, "expected tracepoint counter > 0")
+H.assert!(tp_linfo.id not in links_after_tp_destroy, "destroyed tracepoint link must disappear")
+
+# 6B: Start live Server with XDP + RingBuf + StatsGuard, then brutal Process.exit(:kill)
+H.gc_and_settle()
+fds_before_kills = H.open_fd_count()
+
+for i <- 1..5 do
+  {:ok, crash_srv} =
+    Refract.start(
+      elf: v1_elf,
+      program: "xdp_monitor",
+      attach: {:xdp, ifname},
+      ringbuf_map: "events_rb",
+      on_event: {self(), {:crash_rb, i}},
+      enable_stats: true
+    )
+
+  H.ping!(peer_ip, 3)
+  _ = H.collect_events({:crash_rb, i}, 3)
+  {:ok, crash_st} = Refract.status(crash_srv)
+  crash_link_id = crash_st.link.id
+  crash_prog_id = crash_st.program.id
+
+  mon_ref = Process.monitor(crash_srv)
+  Process.exit(crash_srv, :kill)
+
+  receive do
+    {:DOWN, ^mon_ref, :process, ^crash_srv, :killed} -> :ok
+  after
+    2_000 -> raise("crash_srv #{i} did not exit on :kill")
+  end
+
+  H.gc_and_settle()
+
+  {:ok, links_after_kill} = Refract.list_links()
+  {:ok, progs_after_kill} = Refract.list_progs()
+
+  H.assert!(crash_link_id not in links_after_kill, "killed server #{i} link_id leaked!")
+  H.assert!(crash_prog_id not in progs_after_kill, "killed server #{i} prog_id leaked!")
+
+  if i == 1 do
+    IO.puts(
+      "Post-:kill cleanup: killed link_id=#{crash_link_id} gone=true, " <>
+        "prog_id=#{crash_prog_id} gone=true"
+    )
+  end
+end
+
+fds_after_kills = H.open_fd_count()
+fd_delta = fds_after_kills - fds_before_kills
+
+IO.puts(
+  "5x brutal :kill FD audit: before=#{fds_before_kills}, after=#{fds_after_kills}, delta=#{fd_delta}"
+)
+
+H.assert!(fd_delta == 0, "expected 0 FD leak across 5x :kill, got delta=#{fd_delta}")
+IO.puts("PROOF 6: PASS")
+
+IO.puts("\n=== ALL 6 LIVE PROOFS PASSED ===")
