@@ -30,6 +30,7 @@ defmodule Refract do
   defdelegate status(server, timeout \\ 5_000), to: Server
   defdelegate hot_swap(server, source, opts \\ []), to: Server
   defdelegate stop(server, reason \\ :normal), to: Server
+  defdelegate unpin_and_stop(server, reason \\ :normal), to: Server
 
   @doc """
   Compiles (if needed), loads, and attaches an eBPF program under a linked
@@ -80,6 +81,29 @@ defmodule Refract do
   defdelegate list_progs(), to: Telemetry, as: :list_prog_ids
   defdelegate list_links(), to: Telemetry, as: :list_link_ids
   defdelegate list_maps(), to: Telemetry, as: :list_map_ids
+
+  @doc """
+  Enables kernel `BPF_STATS_RUN_TIME` globally and returns an RAII guard handle.
+  """
   defdelegate enable_stats(), to: Telemetry, as: :enable_runtime_stats
-  defdelegate disable_stats(guard), to: Telemetry, as: :disable_runtime_stats
+
+  @doc """
+  Dynamically enables kernel `BPF_STATS_RUN_TIME` on a running `Refract.Server`
+  without reloading the eBPF program.
+  """
+  def enable_stats(server) do
+    Server.set_stats(server, true)
+  end
+
+  @doc """
+  Disables kernel `BPF_STATS_RUN_TIME` either for a raw RAII stats guard handle
+  or dynamically on a running `Refract.Server`.
+  """
+  def disable_stats(guard) when is_reference(guard) do
+    Telemetry.disable_runtime_stats(guard)
+  end
+
+  def disable_stats(server) do
+    Server.set_stats(server, false)
+  end
 end

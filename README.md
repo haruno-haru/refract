@@ -6,23 +6,26 @@
 
 - **Live Dual-Frontend Compilation**:
   - `Refract.Compiler.C`: Compiles CO-RE C directly to ELF64 in memory via Linux `memfd_create` and `clang -O2 -g -target bpf -mcpu=v3 -c -o -`, using a cached `vmlinux.h` dumped once from `/sys/kernel/btf/vmlinux`.
-  - `Refract.Compiler.Pure`: Zero-`clang` pure-Elixir eBPF ISA v3 + ELF64 + `.BTF` + `.BTF.ext` compiler supporting BTF-defined maps and `R_BPF_64_64` relocations.
+  - `Refract.Compiler.Pure`: Zero-`clang` pure-Elixir eBPF ISA v3 + ELF64 + `.BTF` + `.BTF.ext` compiler supporting BTF-defined maps (including lock-free `BPF_MAP_TYPE_PERCPU_ARRAY`) and `R_BPF_64_64` relocations.
 - **Managed Atomic Lifecycle (`Refract.Server`)**:
-  - OTP `GenServer` owning RAII `ErlNifResourceType` handles (`refract_object`, `refract_link`, `refract_ringbuf`, `refract_stats`, `refract_memfd`) for automatic kernel cleanup on normal shutdown or process crash.
+  - OTP `GenServer` owning RAII `ErlNifResourceType` handles (`refract_object`, `refract_link`, `refract_ringbuf`, `refract_stats`, `refract_memfd`, `refract_pinned_map`) for automatic kernel cleanup on normal shutdown or process crash.
   - Transactional `hot_swap/2..3` reuses live map FDs (`bpf_map__reuse_fd`), loads and verifies the new object on a dirty IO scheduler, swaps the active kernel `bpf_link` atomically (`bpf_link__update_program`), and rolls back cleanly if the verifier rejects the candidate.
-- **Zero-Polling Ring Buffer Streaming (`Refract.RingBuf`)**:
+  - Optional `/sys/fs/bpf` pinning (`pin_dir`) keeps pinned links and maps live in the kernel across supervisor restarts or process crashes for zero-packet-drop takeover until `unpin_and_stop/1..2`.
+- **Bounded & Packed Zero-Polling Ring Buffer Streaming (`Refract.RingBuf`)**:
   - Integrates `ring_buffer__epoll_fd` with BEAM `enif_select` (`ERL_NIF_SELECT_READ` / `ERL_NIF_SELECT_STOP` + `enif_monitor_process`) so kernel samples wake the owning Elixir process with zero polling threads and zero idle wakeups.
-- **Kernel Telemetry (`Refract.Telemetry`)**:
-  - RAII `bpf_enable_stats(BPF_STATS_RUN_TIME)` guard, `bpf_prog_get_info_by_fd`, `bpf_link_get_info_by_fd`, `bpf_*_get_next_id` enumeration, and `bpf_map_lookup_batch`.
+  - Bounded `consume/2` (`max_events`) and single-binary `consume_packed/2` (`max_events`, `max_bytes`, plus zero-copy `decode_packed/1` and `fold_packed/3`) yield cooperatively back to the BEAM scheduler when `has_more == true`, preventing scheduler lockup and RSS blowup under overload.
+- **Per-CPU Maps & Kernel Telemetry (`Refract.Map`, `Refract.Telemetry`)**:
+  - Native `PERCPU_ARRAY` / `PERCPU_HASH` lookups (`lookup_percpu/2..3`), in-C `u64` summation (`lookup_percpu_sum_u64/2..3`), uniform/per-CPU updates (`update_percpu/3..5`), and `num_possible_cpus/0`.
+  - `enable_stats: false` by default (avoiding per-packet runtime timing overhead on high-rate XDP paths) with dynamic runtime toggling via `Refract.enable_stats/1` and `Refract.disable_stats/1`, plus `bpf_prog_get_info_by_fd`, `bpf_link_get_info_by_fd`, `bpf_*_get_next_id`, and `bpf_map_lookup_batch`.
 
 ## Module Architecture
 
 ```text
 Refract                     Top-level public facade (compile, attach, hot_swap, status, stats)
-|-- Refract.Server          OTP GenServer owning object, link, ringbuf, stats, and hot-swap
-|-- Refract.Map             Map lookup, update, delete, batch lookup, reuse_fd, fd, info
-|-- Refract.Link            XDP, TCX, tracepoint attach, update_program, destroy, info
-|-- Refract.RingBuf         Zero-polling enif_select ring buffer open, select, consume, close
+|-- Refract.Server          OTP GenServer owning object, link, ringbuf, stats, pins, and hot-swap
+|-- Refract.Map             Map CRUD, per-CPU lookup/sum/update, batch lookup, pin/open_pinned, reuse_fd
+|-- Refract.Link            XDP, TCX, tracepoint attach, update_program, pin/unpin/open_pinned, destroy
+|-- Refract.RingBuf         Bounded/packed enif_select ring buffer open, select, consume, decode/fold
 |-- Refract.Telemetry       Runtime stats guard, prog/link info, and kernel ID listing
 |-- Refract.Compiler.C      In-memory memfd + clang CO-RE compiler with cached vmlinux.h
 |-- Refract.Compiler.Pure   Zero-clang pure-Elixir eBPF ISA v3 + ELF64 + BTF compiler

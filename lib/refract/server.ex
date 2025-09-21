@@ -4,12 +4,16 @@ defmodule Refract.Server do
   buffer, and optional kernel runtime stats guard.
 
   Provides:
-    * Zero-polling kernel ring buffer event delivery via `enif_select`
+    * Zero-polling kernel ring buffer event delivery via `enif_select` with
+      bounded draining (`:list` or `:packed` mode) and cooperative BEAM
+      scheduler yielding under overload
     * Transactional state-preserving atomic hot-swap (`Refract.Map.reuse_fd/3` +
       `Refract.Link.update_program/3`) with automatic rollback on verifier failure
-    * Full `bpftool`-parity program, link, and map telemetry
-    * Crash-safe automatic teardown via BEAM resource destructors and
-      `ERL_NIF_SELECT_STOP`
+    * Optional `/sys/fs/bpf` pinning and zero-packet-drop crash/restart takeover
+    * Dynamic runtime toggling of `BPF_STATS_RUN_TIME` (`enable_stats: false`
+      by default)
+    * Crash-safe automatic teardown for unpinned resources via BEAM resource
+      destructors and `ERL_NIF_SELECT_STOP`
   """
 
   use GenServer
@@ -21,19 +25,31 @@ defmodule Refract.Server do
   alias Refract.RingBuf
   alias Refract.Telemetry
 
+  @default_ringbuf_max_events 512
+  @default_ringbuf_max_bytes 262_144
+
   defstruct [
     :object,
     :link,
     :ringbuf,
     :ringbuf_map,
     :select_ref,
+    :drain_ref,
     :stats_guard,
     :program_name,
     :attach_spec,
     :maps,
     :on_event,
     :compile_opts,
+    :pin_dir,
+    :pinned_link_path,
+    pinned_maps: %{},
+    adopted: false,
+    ringbuf_max_events: @default_ringbuf_max_events,
+    ringbuf_max_bytes: @default_ringbuf_max_bytes,
+    ringbuf_mode: :list,
     select_wakeups: 0,
+    drain_yields: 0,
     events_received: 0,
     swap_count: 0,
     last_wake_drain_us: nil
@@ -48,8 +64,16 @@ defmodule Refract.Server do
     * `:attach` - `{:xdp, ifname_or_index}` | `{:tcx, ifname_or_index, :ingress | :egress}`
       | `{:tracepoint, category, name}` | `:none`
     * `:ringbuf_map` - optional ringbuf map name to stream via `enif_select`
-    * `:on_event` - callback `fn(event_bin) -> any()` or `{pid, tag}`
-    * `:enable_stats` - enable kernel `BPF_STATS_RUN_TIME` (default `true`)
+    * `:ringbuf_mode` - `:list` (default) or `:packed`
+    * `:ringbuf_max_events` - max samples drained per NIF call (default `512`)
+    * `:ringbuf_max_bytes` - byte soft-cap per `:packed` drain (default `262_144`)
+    * `:on_event` - callback for drained events:
+      - in `:list` mode: `fn(event_bin) -> any()` or `{pid, tag}` (sends `{tag, events}`)
+      - in `:packed` mode: `fn(packed_bin) -> any()`, `fn(count, packed_bin) -> any()`,
+        or `{pid, tag}` (sends `{tag, count, packed_bin}`)
+    * `:enable_stats` - enable kernel `BPF_STATS_RUN_TIME` on start (default `false`)
+    * `:pin_dir` - optional `/sys/fs/bpf/...` directory for pinning link + maps
+      and zero-packet-drop crash/restart adoption
     * `:reuse_maps` - map of `%{map_name => fd_or_source}` before load
     * `:open_opts` - map passed to `object_open_mem/2`
     * `:compile_opts` - keyword opts passed to `Refract.Compiler.C`
@@ -69,7 +93,7 @@ defmodule Refract.Server do
   end
 
   @doc """
-  Returns live program, link, map, ringbuf, and hot-swap telemetry.
+  Returns live program, link, map, ringbuf, stats, pinning, and hot-swap telemetry.
   """
   def status(server, timeout \\ 5_000), do: GenServer.call(server, :status, timeout)
 
@@ -79,6 +103,13 @@ defmodule Refract.Server do
   """
   def hot_swap(server, source, opts \\ []),
     do: GenServer.call(server, {:hot_swap, source, opts}, Keyword.get(opts, :timeout, 15_000))
+
+  @doc """
+  Enables or disables kernel `BPF_STATS_RUN_TIME` dynamically on a live server
+  without reloading or detaching the running program.
+  """
+  def set_stats(server, enabled) when is_boolean(enabled),
+    do: GenServer.call(server, {:set_stats, enabled})
 
   @doc """
   Looks up a map entry by binary key on the currently active object.
@@ -99,15 +130,46 @@ defmodule Refract.Server do
     do: GenServer.call(server, {:map_delete, map_name, key_bin})
 
   @doc """
+  Looks up a per-CPU map entry on the currently active object.
+  """
+  def map_lookup_percpu(server, map_name, key_bin),
+    do: GenServer.call(server, {:map_lookup_percpu, map_name, key_bin})
+
+  @doc """
+  Sums a per-CPU `u64` map entry directly in C on the currently active object.
+  """
+  def map_lookup_percpu_sum_u64(server, map_name, key_bin),
+    do: GenServer.call(server, {:map_lookup_percpu_sum_u64, map_name, key_bin})
+
+  @doc """
+  Updates a per-CPU map entry on the currently active object.
+  """
+  def map_update_percpu(server, map_name, key_bin, values_or_bin, flags \\ 0),
+    do: GenServer.call(server, {:map_update_percpu, map_name, key_bin, values_or_bin, flags})
+
+  @doc """
   Batch-reads up to `max_entries` entries from a map on the active object.
   """
   def map_lookup_batch(server, map_name, batch_size \\ 64, max_entries \\ 1024),
     do: GenServer.call(server, {:map_lookup_batch, map_name, batch_size, max_entries})
 
   @doc """
-  Stops the server and releases all owned kernel eBPF resources.
+  Stops the server and releases local handles.
+
+  For unpinned servers this immediately detaches the kernel link and frees maps.
+  For pinned servers (`:pin_dir`), pinned kernel links and maps remain active
+  for takeover until `unpin_and_stop/1..2` is called.
   """
   def stop(server, reason \\ :normal), do: GenServer.stop(server, reason)
+
+  @doc """
+  Unpins any pinned link and maps under `:pin_dir`, removes the pin directory
+  if empty, and stops the server so the kernel detaches the link immediately.
+  """
+  def unpin_and_stop(server, reason \\ :normal) do
+    :ok = GenServer.call(server, :unpin)
+    GenServer.stop(server, reason)
+  end
 
   @impl true
   def init(opts) do
@@ -116,24 +178,33 @@ defmodule Refract.Server do
     reuse_maps = Keyword.get(opts, :reuse_maps, %{})
     attach_spec = Keyword.get(opts, :attach, :none)
     ringbuf_map = Keyword.get(opts, :ringbuf_map)
+    ringbuf_mode = Keyword.get(opts, :ringbuf_mode, :list)
+    ringbuf_max_events = Keyword.get(opts, :ringbuf_max_events, @default_ringbuf_max_events)
+    ringbuf_max_bytes = Keyword.get(opts, :ringbuf_max_bytes, @default_ringbuf_max_bytes)
     on_event = Keyword.get(opts, :on_event)
-    enable_stats = Keyword.get(opts, :enable_stats, true)
+    enable_stats = Keyword.get(opts, :enable_stats, false)
+    pin_dir = Keyword.get(opts, :pin_dir)
 
-    with {:ok, elf_bin, _compile_us} <- compile_source(opts, compile_opts),
+    with :ok <- validate_ringbuf_opts(ringbuf_mode, ringbuf_max_events, ringbuf_max_bytes),
+         :ok <- validate_pin_dir(pin_dir),
+         {:ok, elf_bin, _compile_us} <- compile_source(opts, compile_opts),
          {:ok, %{object: obj, programs: progs, maps: maps}} <-
            Native.object_open_mem(elf_bin, open_opts) do
-      case init_opened_object(
-             obj,
-             progs,
-             maps,
-             opts,
-             reuse_maps,
-             attach_spec,
-             ringbuf_map,
-             on_event,
-             enable_stats,
-             compile_opts
-           ) do
+      cfg = %{
+        opts: opts,
+        reuse_maps: reuse_maps,
+        attach_spec: attach_spec,
+        ringbuf_map: ringbuf_map,
+        ringbuf_mode: ringbuf_mode,
+        ringbuf_max_events: ringbuf_max_events,
+        ringbuf_max_bytes: ringbuf_max_bytes,
+        on_event: on_event,
+        enable_stats: enable_stats,
+        compile_opts: compile_opts,
+        pin_dir: pin_dir
+      }
+
+      case init_opened_object(obj, progs, maps, cfg) do
         {:ok, state} ->
           {:ok, state}
 
@@ -146,44 +217,176 @@ defmodule Refract.Server do
     end
   end
 
-  defp init_opened_object(
-         obj,
-         progs,
-         maps,
-         opts,
-         reuse_maps,
-         attach_spec,
-         ringbuf_map,
-         on_event,
-         enable_stats,
-         compile_opts
-       ) do
-    with :ok <- apply_map_reuse(obj, reuse_maps),
+  defp init_opened_object(obj, progs, maps, %{pin_dir: nil} = cfg) do
+    with :ok <- apply_map_reuse(obj, cfg.reuse_maps),
          :ok <- Native.object_load(obj),
-         {:ok, prog_name} <- resolve_program_name(Keyword.get(opts, :program), progs),
-         {:ok, link} <- Link.attach(obj, prog_name, attach_spec) do
-      case init_ringbuf_and_stats(obj, ringbuf_map, enable_stats) do
+         {:ok, prog_name} <- resolve_program_name(Keyword.get(cfg.opts, :program), progs),
+         {:ok, link} <- Link.attach(obj, prog_name, cfg.attach_spec) do
+      case init_ringbuf_and_stats(obj, cfg.ringbuf_map, cfg.enable_stats) do
         {:ok, rb, sel_ref, stats_guard} ->
           {:ok,
-           %__MODULE__{
-             object: obj,
-             link: link,
-             ringbuf: rb,
-             ringbuf_map: ringbuf_map,
-             select_ref: sel_ref,
-             stats_guard: stats_guard,
-             program_name: prog_name,
-             attach_spec: attach_spec,
-             maps: maps,
-             on_event: on_event,
-             compile_opts: compile_opts
-           }}
+           build_state(obj, link, rb, sel_ref, stats_guard, prog_name, maps, cfg, %{
+             pinned_link_path: nil,
+             pinned_maps: %{},
+             adopted: false
+           })}
 
         {:error, _} = err ->
           if link, do: Link.destroy(link)
           err
       end
     end
+  end
+
+  defp init_opened_object(obj, progs, maps, %{pin_dir: pin_dir} = cfg) when is_binary(pin_dir) do
+    with :ok <- File.mkdir_p(pin_dir),
+         {:ok, existing_reuse, opened_pmaps, existing_pinned_maps} <-
+           open_existing_pinned_maps(pin_dir, maps, cfg.reuse_maps) do
+      try do
+        link_pin_path = link_pin_path(pin_dir)
+        merged_reuse = Map.merge(existing_reuse, cfg.reuse_maps)
+
+        if cfg.attach_spec != :none and File.exists?(link_pin_path) do
+          init_adopted_pinned(
+            obj,
+            progs,
+            maps,
+            cfg,
+            merged_reuse,
+            link_pin_path,
+            existing_pinned_maps
+          )
+        else
+          init_fresh_pinned(
+            obj,
+            progs,
+            maps,
+            cfg,
+            merged_reuse,
+            link_pin_path,
+            existing_pinned_maps
+          )
+        end
+      after
+        Enum.each(opened_pmaps, &BpfMap.close/1)
+      end
+    end
+  end
+
+  defp init_adopted_pinned(
+         obj,
+         progs,
+         maps,
+         cfg,
+         merged_reuse,
+         link_pin_path,
+         existing_pinned_maps
+       ) do
+    with {:ok, link} <- Link.open_pinned(link_pin_path) do
+      result =
+        with :ok <- apply_map_reuse(obj, merged_reuse),
+             :ok <- Native.object_load(obj),
+             {:ok, prog_name} <- resolve_program_name(Keyword.get(cfg.opts, :program), progs),
+             :ok <- Link.update_program(link, obj, prog_name),
+             {:ok, all_pinned_maps, newly_pinned_maps} <-
+               pin_missing_maps(obj, maps, cfg.pin_dir, existing_pinned_maps) do
+          case init_ringbuf_and_stats(obj, cfg.ringbuf_map, cfg.enable_stats) do
+            {:ok, rb, sel_ref, stats_guard} ->
+              {:ok,
+               build_state(obj, link, rb, sel_ref, stats_guard, prog_name, maps, cfg, %{
+                 pinned_link_path: link_pin_path,
+                 pinned_maps: all_pinned_maps,
+                 adopted: true
+               })}
+
+            {:error, _} = err ->
+              rollback_pinned_maps(obj, newly_pinned_maps)
+              err
+          end
+        end
+
+      case result do
+        {:ok, _} = ok ->
+          ok
+
+        {:error, _} = err ->
+          # Closes only userspace FD; existing pinned link stays live in the kernel
+          Link.destroy(link)
+          err
+      end
+    end
+  end
+
+  defp init_fresh_pinned(
+         obj,
+         progs,
+         maps,
+         cfg,
+         merged_reuse,
+         link_pin_path,
+         existing_pinned_maps
+       ) do
+    with :ok <- apply_map_reuse(obj, merged_reuse),
+         :ok <- Native.object_load(obj),
+         {:ok, prog_name} <- resolve_program_name(Keyword.get(cfg.opts, :program), progs),
+         {:ok, link} <- Link.attach(obj, prog_name, cfg.attach_spec) do
+      pin_result =
+        with {:ok, pinned_link} <- maybe_pin_link(link, link_pin_path),
+             {:ok, all_pinned_maps, newly_pinned_maps} <-
+               pin_missing_maps(obj, maps, cfg.pin_dir, existing_pinned_maps) do
+          case init_ringbuf_and_stats(obj, cfg.ringbuf_map, cfg.enable_stats) do
+            {:ok, rb, sel_ref, stats_guard} ->
+              {:ok,
+               build_state(obj, link, rb, sel_ref, stats_guard, prog_name, maps, cfg, %{
+                 pinned_link_path: pinned_link,
+                 pinned_maps: all_pinned_maps,
+                 adopted: false
+               })}
+
+            {:error, _} = err ->
+              rollback_pinned_maps(obj, newly_pinned_maps)
+              if link && pinned_link, do: Link.unpin(link, pinned_link)
+              err
+          end
+        else
+          {:error, _} = err ->
+            if link, do: Link.unpin(link, link_pin_path)
+            err
+        end
+
+      case pin_result do
+        {:ok, _} = ok ->
+          ok
+
+        {:error, _} = err ->
+          if link, do: Link.destroy(link)
+          err
+      end
+    end
+  end
+
+  defp build_state(obj, link, rb, sel_ref, stats_guard, prog_name, maps, cfg, pin_meta) do
+    %__MODULE__{
+      object: obj,
+      link: link,
+      ringbuf: rb,
+      ringbuf_map: cfg.ringbuf_map,
+      select_ref: sel_ref,
+      drain_ref: nil,
+      stats_guard: stats_guard,
+      program_name: prog_name,
+      attach_spec: cfg.attach_spec,
+      maps: maps,
+      on_event: cfg.on_event,
+      compile_opts: cfg.compile_opts,
+      pin_dir: cfg.pin_dir,
+      pinned_link_path: pin_meta.pinned_link_path,
+      pinned_maps: pin_meta.pinned_maps,
+      adopted: pin_meta.adopted,
+      ringbuf_max_events: cfg.ringbuf_max_events,
+      ringbuf_max_bytes: cfg.ringbuf_max_bytes,
+      ringbuf_mode: cfg.ringbuf_mode
+    }
   end
 
   defp init_ringbuf_and_stats(obj, ringbuf_map, enable_stats) do
@@ -231,7 +434,14 @@ defmodule Refract.Server do
       maps: map_infos,
       map_names: state.maps,
       ringbuf_active: state.ringbuf != nil,
+      ringbuf_mode: state.ringbuf_mode,
+      ringbuf_max_events: state.ringbuf_max_events,
+      stats_enabled: state.stats_guard != nil,
+      pinned: state.pin_dir != nil,
+      pin_dir: state.pin_dir,
+      adopted: state.adopted,
       select_wakeups: state.select_wakeups,
+      drain_yields: state.drain_yields,
       events_received: state.events_received,
       swap_count: state.swap_count,
       last_wake_drain_us: state.last_wake_drain_us
@@ -248,6 +458,46 @@ defmodule Refract.Server do
     end
   end
 
+  def handle_call({:set_stats, true}, _from, %{stats_guard: guard} = state) when guard != nil do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:set_stats, true}, _from, state) do
+    case Telemetry.enable_runtime_stats() do
+      {:ok, guard} -> {:reply, :ok, %{state | stats_guard: guard}}
+      {:error, _} = err -> {:reply, err, state}
+    end
+  end
+
+  def handle_call({:set_stats, false}, _from, %{stats_guard: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:set_stats, false}, _from, %{stats_guard: guard} = state) do
+    _ = Telemetry.disable_runtime_stats(guard)
+    {:reply, :ok, %{state | stats_guard: nil}}
+  end
+
+  def handle_call(:unpin, _from, state) do
+    if state.link && state.pinned_link_path do
+      _ = Link.unpin(state.link, state.pinned_link_path)
+    end
+
+    Enum.each(state.pinned_maps, fn {mname, mpath} ->
+      case BpfMap.unpin(state.object, mname, mpath) do
+        :ok -> :ok
+        {:error, _} -> _ = File.rm(mpath)
+      end
+    end)
+
+    if is_binary(state.pin_dir) do
+      _ = File.rmdir(state.pin_dir)
+    end
+
+    new_state = %{state | pin_dir: nil, pinned_link_path: nil, pinned_maps: %{}}
+    {:reply, :ok, new_state}
+  end
+
   def handle_call({:map_lookup, map_name, key_bin}, _from, state) do
     {:reply, BpfMap.lookup(state.object, map_name, key_bin), state}
   end
@@ -260,39 +510,32 @@ defmodule Refract.Server do
     {:reply, BpfMap.delete(state.object, map_name, key_bin), state}
   end
 
+  def handle_call({:map_lookup_percpu, map_name, key_bin}, _from, state) do
+    {:reply, BpfMap.lookup_percpu(state.object, map_name, key_bin), state}
+  end
+
+  def handle_call({:map_lookup_percpu_sum_u64, map_name, key_bin}, _from, state) do
+    {:reply, BpfMap.lookup_percpu_sum_u64(state.object, map_name, key_bin), state}
+  end
+
+  def handle_call({:map_update_percpu, map_name, key_bin, values_or_bin, flags}, _from, state) do
+    {:reply, BpfMap.update_percpu(state.object, map_name, key_bin, values_or_bin, flags), state}
+  end
+
   def handle_call({:map_lookup_batch, map_name, batch_size, max_entries}, _from, state) do
     {:reply, BpfMap.lookup_batch(state.object, map_name, batch_size, max_entries), state}
   end
 
   @impl true
   def handle_info({:select, rb, ref, :ready_input}, %{ringbuf: rb, select_ref: ref} = state) do
-    t0 = System.monotonic_time(:microsecond)
+    state = %{state | select_ref: nil, select_wakeups: state.select_wakeups + 1}
+    drain_ringbuf_batch(state)
+  end
 
-    case RingBuf.consume(rb) do
-      {:ok, events} ->
-        drain_us = System.monotonic_time(:microsecond) - t0
-        dispatch_events(state.on_event, events)
-
-        new_ref = make_ref()
-
-        case RingBuf.select(rb, new_ref) do
-          :ok ->
-            {:noreply,
-             %{
-               state
-               | select_ref: new_ref,
-                 select_wakeups: state.select_wakeups + 1,
-                 events_received: state.events_received + length(events),
-                 last_wake_drain_us: drain_us
-             }}
-
-          {:error, :closed} ->
-            {:noreply, %{state | select_ref: nil}}
-        end
-
-      {:error, :closed} ->
-        {:noreply, %{state | select_ref: nil}}
-    end
+  def handle_info({:refract_drain, ref}, %{ringbuf: rb, drain_ref: ref} = state)
+      when rb != nil and ref != nil do
+    state = %{state | drain_ref: nil, drain_yields: state.drain_yields + 1}
+    drain_ringbuf_batch(state)
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -306,7 +549,78 @@ defmodule Refract.Server do
     :ok
   end
 
-  # ==================== Helpers ====================
+  # ==================== RingBuf Bounded Draining ====================
+
+  defp drain_ringbuf_batch(%{ringbuf_mode: :list} = state) do
+    t0 = System.monotonic_time(:microsecond)
+
+    case RingBuf.consume(state.ringbuf, max_events: state.ringbuf_max_events) do
+      {:ok, events, has_more} ->
+        drain_us = System.monotonic_time(:microsecond) - t0
+        dispatch_events(state.on_event, events)
+
+        next_state = %{
+          state
+          | events_received: state.events_received + length(events),
+            last_wake_drain_us: drain_us
+        }
+
+        maybe_yield_or_rearm(next_state, has_more)
+
+      {:error, :closed} ->
+        {:noreply, %{state | select_ref: nil, drain_ref: nil}}
+
+      {:error, _reason} ->
+        maybe_yield_or_rearm(state, false)
+    end
+  end
+
+  defp drain_ringbuf_batch(%{ringbuf_mode: :packed} = state) do
+    t0 = System.monotonic_time(:microsecond)
+
+    case RingBuf.consume_packed(state.ringbuf,
+           max_events: state.ringbuf_max_events,
+           max_bytes: state.ringbuf_max_bytes
+         ) do
+      {:ok, count, packed_bin, has_more} ->
+        drain_us = System.monotonic_time(:microsecond) - t0
+        if count > 0, do: dispatch_packed(state.on_event, count, packed_bin)
+
+        next_state = %{
+          state
+          | events_received: state.events_received + count,
+            last_wake_drain_us: drain_us
+        }
+
+        maybe_yield_or_rearm(next_state, has_more)
+
+      {:error, :closed} ->
+        {:noreply, %{state | select_ref: nil, drain_ref: nil}}
+
+      {:error, _reason} ->
+        maybe_yield_or_rearm(state, false)
+    end
+  end
+
+  defp maybe_yield_or_rearm(state, true) do
+    drain_ref = make_ref()
+    send(self(), {:refract_drain, drain_ref})
+    {:noreply, %{state | drain_ref: drain_ref}}
+  end
+
+  defp maybe_yield_or_rearm(state, false) do
+    new_ref = make_ref()
+
+    case RingBuf.select(state.ringbuf, new_ref) do
+      :ok ->
+        {:noreply, %{state | select_ref: new_ref, drain_ref: nil}}
+
+      {:error, :closed} ->
+        {:noreply, %{state | select_ref: nil, drain_ref: nil}}
+    end
+  end
+
+  # ==================== Hot-Swap & Helpers ====================
 
   defp do_hot_swap(source, opts, state) do
     t_total = System.monotonic_time(:microsecond)
@@ -331,6 +645,16 @@ defmodule Refract.Server do
           swap_us = System.monotonic_time(:microsecond) - t_swap
           total_us = System.monotonic_time(:microsecond) - t_total
 
+          updated_pinned_maps =
+            if is_binary(state.pin_dir) do
+              case pin_missing_maps(new_obj, new_maps, state.pin_dir, state.pinned_maps) do
+                {:ok, all_pinned, _newly} -> all_pinned
+                {:error, _} -> state.pinned_maps
+              end
+            else
+              state.pinned_maps
+            end
+
           Native.object_close(state.object)
 
           {:ok, new_prog_info} = Telemetry.prog_info(new_obj, new_prog_name)
@@ -341,6 +665,7 @@ defmodule Refract.Server do
             | object: new_obj,
               program_name: new_prog_name,
               maps: new_maps,
+              pinned_maps: updated_pinned_maps,
               swap_count: state.swap_count + 1
           }
 
@@ -376,6 +701,88 @@ defmodule Refract.Server do
          :ok <- Link.update_program(link, new_obj, new_prog_name) do
       {:ok, new_prog_name, System.monotonic_time(:microsecond) - t_link0}
     end
+  end
+
+  defp validate_ringbuf_opts(mode, max_events, max_bytes) do
+    cond do
+      mode not in [:list, :packed] ->
+        {:error, {:invalid_ringbuf_mode, mode}}
+
+      not (is_integer(max_events) and max_events > 0) ->
+        {:error, {:invalid_ringbuf_max_events, max_events}}
+
+      not (is_integer(max_bytes) and max_bytes > 0) ->
+        {:error, {:invalid_ringbuf_max_bytes, max_bytes}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_pin_dir(nil), do: :ok
+  defp validate_pin_dir(dir) when is_binary(dir) and byte_size(dir) > 0, do: :ok
+  defp validate_pin_dir(other), do: {:error, {:invalid_pin_dir, other}}
+
+  defp link_pin_path(pin_dir), do: Path.join(pin_dir, "link")
+  defp map_pin_path(pin_dir, mname), do: Path.join(pin_dir, "map_" <> mname)
+
+  defp maybe_pin_link(nil, _path), do: {:ok, nil}
+
+  defp maybe_pin_link(link, path) do
+    case Link.pin(link, path) do
+      :ok -> {:ok, path}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp open_existing_pinned_maps(pin_dir, maps, explicit_reuse) do
+    maps
+    |> Enum.reject(&internal_data_map?/1)
+    |> Enum.reduce_while({:ok, %{}, [], %{}}, fn mname, {:ok, reuse_acc, pmaps_acc, pinned_acc} ->
+      mpath = map_pin_path(pin_dir, mname)
+
+      if Map.has_key?(explicit_reuse, mname) or not File.exists?(mpath) do
+        {:cont, {:ok, reuse_acc, pmaps_acc, pinned_acc}}
+      else
+        case BpfMap.open_pinned(mpath) do
+          {:ok, pmap} ->
+            {:cont,
+             {:ok, Map.put(reuse_acc, mname, pmap), [pmap | pmaps_acc],
+              Map.put(pinned_acc, mname, mpath)}}
+
+          {:error, _} = err ->
+            Enum.each(pmaps_acc, &BpfMap.close/1)
+            {:halt, err}
+        end
+      end
+    end)
+  end
+
+  defp pin_missing_maps(obj, maps, pin_dir, existing_pinned_maps) do
+    maps
+    |> Enum.reject(&internal_data_map?/1)
+    |> Enum.reduce_while({:ok, existing_pinned_maps, []}, fn mname, {:ok, pinned_acc, newly_acc} ->
+      if Map.has_key?(pinned_acc, mname) do
+        {:cont, {:ok, pinned_acc, newly_acc}}
+      else
+        mpath = map_pin_path(pin_dir, mname)
+
+        case BpfMap.pin(obj, mname, mpath) do
+          :ok ->
+            {:cont, {:ok, Map.put(pinned_acc, mname, mpath), [{mname, mpath} | newly_acc]}}
+
+          {:error, _} = err ->
+            rollback_pinned_maps(obj, newly_acc)
+            {:halt, err}
+        end
+      end
+    end)
+  end
+
+  defp rollback_pinned_maps(obj, newly_pinned_maps) do
+    Enum.each(newly_pinned_maps, fn {mname, mpath} ->
+      _ = BpfMap.unpin(obj, mname, mpath)
+    end)
   end
 
   defp normalize_source(bin) when is_binary(bin), do: [elf: bin]
@@ -482,5 +889,19 @@ defmodule Refract.Server do
 
   defp dispatch_events({pid, tag}, events) when is_pid(pid) do
     send(pid, {tag, events})
+  end
+
+  defp dispatch_packed(nil, _count, _packed_bin), do: :ok
+
+  defp dispatch_packed(fun, _count, packed_bin) when is_function(fun, 1) do
+    fun.(packed_bin)
+  end
+
+  defp dispatch_packed(fun, count, packed_bin) when is_function(fun, 2) do
+    fun.(count, packed_bin)
+  end
+
+  defp dispatch_packed({pid, tag}, count, packed_bin) when is_pid(pid) do
+    send(pid, {tag, count, packed_bin})
   end
 end

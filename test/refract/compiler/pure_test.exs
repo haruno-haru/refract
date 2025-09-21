@@ -29,6 +29,26 @@ defmodule Refract.Compiler.PureTest do
     assert :binary.match(elf, "pure_counter\0") != :nomatch
   end
 
+  test "emits lock-free PERCPU_ARRAY XDP counter without BPF_ATOMIC" do
+    assert {:ok, elf, _elapsed_us} =
+             Pure.xdp_percpu_packet_counter(name: "pure_pcpu_cnt", map_name: "pcpu_cnt", max_entries: 2)
+
+    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+    assert :binary.match(elf, ".maps\0") != :nomatch
+    assert :binary.match(elf, ".relxdp\0") != :nomatch
+    assert :binary.match(elf, "pcpu_cnt\0") != :nomatch
+    assert :binary.match(elf, "pure_pcpu_cnt\0") != :nomatch
+
+    # Lock-free sequence: ldx_mem dw r1, [r0+0] (0x79, 0x01), add64 r1, 1 (0x07, 0x01, 1), stx_mem dw [r0+0], r1 (0x7B, 0x10)
+    expected_inc =
+      <<0x79, 0x01, 0::little-16, 0::little-32, 0x07, 0x01, 0::little-16, 1::little-32, 0x7B,
+        0x10, 0::little-16, 0::little-32>>
+
+    assert :binary.match(elf, expected_inc) != :nomatch
+    # Must not emit BPF_ATOMIC 64-bit add (opcode 0xDB, dst=r0, src=r1 -> 0x10)
+    assert :binary.match(elf, <<0xDB, 0x10, 0::little-16, 0::little-32>>) == :nomatch
+  end
+
   test "emits BTF ringbuf map definition without key or value fields" do
     assert {:ok, elf} =
              Pure.compile(%{

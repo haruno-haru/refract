@@ -91,7 +91,7 @@ defmodule Refract.Compiler.Pure do
     * `:section` - ELF section name (default `"xdp"`)
     * `:name` - program function name (default `"xdp_prog"`)
     * `:license` - license string (default `"GPL"`)
-    * `:maps` - list of map specs: `%{name: ..., type: :array | :hash | :ringbuf, max_entries: n, key_type: :u32, value_type: :u64}`
+    * `:maps` - list of map specs: `%{name: ..., type: :array | :percpu_array | :hash | :percpu_hash | :ringbuf, max_entries: n, key_type: :u32, value_type: :u64}`
     * `:instructions` - list of eBPF instructions and `{:label, atom}` markers
   """
   def compile(spec) when is_map(spec) do
@@ -121,8 +121,18 @@ defmodule Refract.Compiler.Pure do
 
   @doc """
   Builds a ready-to-load XDP program in pure Elixir that counts packets in a
-  BTF-defined `BPF_MAP_TYPE_ARRAY` map (`key: u32`, `value: u64`) and returns
-  `XDP_PASS` (2) by default.
+  BTF-defined `BPF_MAP_TYPE_ARRAY` or `BPF_MAP_TYPE_PERCPU_ARRAY` map
+  (`key: u32`, `value: u64`) and returns `XDP_PASS` (2) by default.
+
+  Options:
+    * `:name` - program name (default `"pure_xdp_counter"`)
+    * `:map_name` - counter map name (default `"pkt_cnt"`)
+    * `:action` - XDP return code (default `2` for `XDP_PASS`)
+    * `:max_entries` - map capacity (default `1`)
+    * `:key_index` - counter array index (default `0`)
+    * `:percpu` - when `true` (or `map_type: :percpu_array`), uses
+      `BPF_MAP_TYPE_PERCPU_ARRAY` (6) with lock-free load-add-store increments
+      instead of `BPF_ATOMIC`
   """
   def xdp_packet_counter(opts \\ []) do
     prog_name = Keyword.get(opts, :name, "pure_xdp_counter")
@@ -131,6 +141,26 @@ defmodule Refract.Compiler.Pure do
     max_entries = Keyword.get(opts, :max_entries, 1)
     key_index = Keyword.get(opts, :key_index, 0)
 
+    percpu =
+      Keyword.get(opts, :percpu, false) or
+        Keyword.get(opts, :map_type) == :percpu_array
+
+    map_type = if percpu, do: :percpu_array, else: :array
+
+    inc_insns =
+      if percpu do
+        [
+          {:ldx_mem, :dw, :r1, :r0, 0},
+          {:add64, :r1, 1},
+          {:stx_mem, :dw, :r0, :r1, 0}
+        ]
+      else
+        [
+          {:mov64, :r1, 1},
+          {:atomic_add64, :r0, 0, :r1}
+        ]
+      end
+
     spec = %{
       section: "xdp",
       name: prog_name,
@@ -138,29 +168,41 @@ defmodule Refract.Compiler.Pure do
       maps: [
         %{
           name: map_name,
-          type: :array,
+          type: map_type,
           max_entries: max_entries,
           key_type: :u32,
           value_type: :u64
         }
       ],
-      instructions: [
-        {:mov32, :r1, key_index},
-        {:stx_mem, :w, :r10, :r1, -4},
-        {:mov64, :r2, :r10},
-        {:add64, :r2, -4},
-        {:ld_map_fd, :r1, map_name},
-        {:call, :map_lookup_elem},
-        {:jeq64, :r0, 0, :done},
-        {:mov64, :r1, 1},
-        {:atomic_add64, :r0, 0, :r1},
-        {:label, :done},
-        {:mov32, :r0, action},
-        :exit
-      ]
+      instructions:
+        [
+          {:mov32, :r1, key_index},
+          {:stx_mem, :w, :r10, :r1, -4},
+          {:mov64, :r2, :r10},
+          {:add64, :r2, -4},
+          {:ld_map_fd, :r1, map_name},
+          {:call, :map_lookup_elem},
+          {:jeq64, :r0, 0, :done}
+        ] ++
+          inc_insns ++
+          [
+            {:label, :done},
+            {:mov32, :r0, action},
+            :exit
+          ]
     }
 
     compile_timed(spec)
+  end
+
+  @doc """
+  Convenience wrapper for `xdp_packet_counter/1` using a lock-free
+  `BPF_MAP_TYPE_PERCPU_ARRAY` counter map.
+  """
+  def xdp_percpu_packet_counter(opts \\ []) do
+    opts
+    |> Keyword.put(:percpu, true)
+    |> xdp_packet_counter()
   end
 
   @doc """

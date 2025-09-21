@@ -29,6 +29,9 @@ defmodule RefractTest do
           {:status, 1},
           {:status, 2},
           {:stop, 1},
+          {:stop, 2},
+          {:unpin_and_stop, 1},
+          {:unpin_and_stop, 2},
           {:open_mem, 1},
           {:open_mem, 2},
           {:load, 1},
@@ -37,6 +40,7 @@ defmodule RefractTest do
           {:list_links, 0},
           {:list_maps, 0},
           {:enable_stats, 0},
+          {:enable_stats, 1},
           {:disable_stats, 1}
         ] do
       assert function_exported?(Refract, fun, arity),
@@ -46,13 +50,119 @@ defmodule RefractTest do
 
   test "submodule facades export clean APIs" do
     expected = [
-      {BpfMap, [{:lookup, 3}, {:update, 4}, {:update, 5}, {:delete, 3}, {:lookup_batch, 2}, {:lookup_batch, 3}, {:lookup_batch, 4}, {:reuse_fd, 3}, {:fd, 2}, {:info, 2}]},
-      {Link, [{:attach, 3}, {:attach_xdp, 3}, {:attach_tcx, 4}, {:attach_tracepoint, 4}, {:update_program, 3}, {:destroy, 1}, {:info, 1}, {:info_by_id, 1}, {:if_nametoindex, 1}]},
-      {RingBuf, [{:open, 2}, {:map_fd, 1}, {:select, 2}, {:consume, 1}, {:close, 1}]},
-      {Telemetry, [{:enable_runtime_stats, 0}, {:disable_runtime_stats, 1}, {:prog_info, 2}, {:prog_info_by_id, 1}, {:link_info, 1}, {:link_info_by_id, 1}, {:list_prog_ids, 0}, {:list_link_ids, 0}, {:list_map_ids, 0}]},
-      {Server, [{:start_link, 1}, {:start, 1}, {:status, 1}, {:hot_swap, 2}, {:hot_swap, 3}, {:map_lookup, 3}, {:map_update, 4}, {:map_delete, 3}, {:map_lookup_batch, 2}, {:stop, 1}]},
-      {Compiler.C, [{:ensure_vmlinux_h, 0}, {:ensure_vmlinux_h, 1}, {:compile, 1}, {:compile, 2}, {:compile_timed, 1}, {:compile_timed, 2}]},
-      {Compiler.Pure, [{:compile, 1}, {:compile_timed, 1}, {:xdp_packet_counter, 0}, {:xdp_packet_counter, 1}, {:xdp_return, 0}, {:xdp_return, 1}]}
+      {BpfMap,
+       [
+         {:num_possible_cpus, 0},
+         {:lookup, 2},
+         {:lookup, 3},
+         {:update, 3},
+         {:update, 4},
+         {:update, 5},
+         {:delete, 2},
+         {:delete, 3},
+         {:lookup_percpu, 2},
+         {:lookup_percpu, 3},
+         {:lookup_percpu_sum_u64, 2},
+         {:lookup_percpu_sum_u64, 3},
+         {:update_percpu, 3},
+         {:update_percpu, 4},
+         {:update_percpu, 5},
+         {:lookup_batch, 2},
+         {:lookup_batch, 3},
+         {:lookup_batch, 4},
+         {:pin, 3},
+         {:unpin, 3},
+         {:open_pinned, 1},
+         {:close, 1},
+         {:reuse_fd, 3},
+         {:fd, 1},
+         {:fd, 2},
+         {:info, 1},
+         {:info, 2}
+       ]},
+      {Link,
+       [
+         {:attach, 3},
+         {:attach_xdp, 3},
+         {:attach_tcx, 4},
+         {:attach_tracepoint, 4},
+         {:update_program, 3},
+         {:destroy, 1},
+         {:pin, 2},
+         {:unpin, 1},
+         {:unpin, 2},
+         {:open_pinned, 1},
+         {:pin_path, 1},
+         {:info, 1},
+         {:info_by_id, 1},
+         {:if_nametoindex, 1}
+       ]},
+      {RingBuf,
+       [
+         {:open, 1},
+         {:open, 2},
+         {:map_fd, 1},
+         {:select, 2},
+         {:consume, 1},
+         {:consume, 2},
+         {:consume_packed, 1},
+         {:consume_packed, 2},
+         {:decode_packed, 1},
+         {:fold_packed, 3},
+         {:close, 1}
+       ]},
+      {Telemetry,
+       [
+         {:enable_runtime_stats, 0},
+         {:disable_runtime_stats, 1},
+         {:prog_info, 2},
+         {:prog_info_by_id, 1},
+         {:link_info, 1},
+         {:link_info_by_id, 1},
+         {:list_prog_ids, 0},
+         {:list_link_ids, 0},
+         {:list_map_ids, 0}
+       ]},
+      {Server,
+       [
+         {:start_link, 1},
+         {:start, 1},
+         {:status, 1},
+         {:hot_swap, 2},
+         {:hot_swap, 3},
+         {:set_stats, 2},
+         {:map_lookup, 3},
+         {:map_update, 4},
+         {:map_delete, 3},
+         {:map_lookup_percpu, 3},
+         {:map_lookup_percpu_sum_u64, 3},
+         {:map_update_percpu, 4},
+         {:map_update_percpu, 5},
+         {:map_lookup_batch, 2},
+         {:stop, 1},
+         {:unpin_and_stop, 1},
+         {:unpin_and_stop, 2}
+       ]},
+      {Compiler.C,
+       [
+         {:ensure_vmlinux_h, 0},
+         {:ensure_vmlinux_h, 1},
+         {:compile, 1},
+         {:compile, 2},
+         {:compile_timed, 1},
+         {:compile_timed, 2}
+       ]},
+      {Compiler.Pure,
+       [
+         {:compile, 1},
+         {:compile_timed, 1},
+         {:xdp_packet_counter, 0},
+         {:xdp_packet_counter, 1},
+         {:xdp_percpu_packet_counter, 0},
+         {:xdp_percpu_packet_counter, 1},
+         {:xdp_return, 0},
+         {:xdp_return, 1}
+       ]}
     ]
 
     for {mod, funs} <- expected do
@@ -79,12 +189,19 @@ defmodule RefractTest do
     assert :binary.match(elf, "facade_xdp_pass\0") != :nomatch
   end
 
-  test "Refract.Server rejects missing program source" do
+  test "Refract.Server rejects missing program source and invalid ringbuf/pin opts" do
     assert {:error, :missing_program_source} = Server.start([])
+    assert {:error, {:invalid_ringbuf_mode, :bogus}} = Server.start(ringbuf_mode: :bogus)
+    assert {:error, {:invalid_ringbuf_max_events, 0}} = Server.start(ringbuf_max_events: 0)
+    assert {:error, {:invalid_ringbuf_max_bytes, 0}} = Server.start(ringbuf_max_bytes: 0)
+    assert {:error, {:invalid_pin_dir, ""}} = Server.start(pin_dir: "")
   end
 
   if :os.type() == {:unix, :linux} do
-    test "Linux NIF opens pure-Elixir ELF in memory and resolves lo ifindex" do
+    test "Linux NIF resolves CPU count, lo ifindex, and opens array and percpu pure-Elixir ELFs" do
+      assert {:ok, ncpus} = BpfMap.num_possible_cpus()
+      assert is_integer(ncpus) and ncpus >= 1
+
       assert {:ok, idx} = Link.if_nametoindex("lo")
       assert is_integer(idx) and idx > 0
       assert {:error, _} = Link.if_nametoindex("refract_no_if0")
@@ -96,6 +213,20 @@ defmodule RefractTest do
                Refract.open_mem(elf, %{object_name: "pure_unit"})
 
       assert :ok = Refract.close(obj)
+
+      assert {:ok, pcpu_elf, _us} =
+               Compiler.Pure.xdp_percpu_packet_counter(
+                 name: "pure_pcpu_open",
+                 map_name: "pcpu_cnt"
+               )
+
+      assert {:ok, %{object: pcpu_obj, programs: ["pure_pcpu_open"], maps: ["pcpu_cnt"]}} =
+               Refract.open_mem(pcpu_elf, %{object_name: "pure_pcpu_unit"})
+
+      assert :ok = Refract.close(pcpu_obj)
+
+      assert {:error, :enoent} = Link.open_pinned("/sys/fs/bpf/refract_nonexistent_link")
+      assert {:error, :enoent} = BpfMap.open_pinned("/sys/fs/bpf/refract_nonexistent_map")
     end
   end
 end

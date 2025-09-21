@@ -7,6 +7,7 @@
 alias Refract.Compiler
 alias Refract.Link
 alias Refract.Map, as: BpfMap
+alias Refract.RingBuf
 alias Refract.Server
 alias Refract.Telemetry
 
@@ -35,6 +36,27 @@ defmodule LiveVerifyHelpers do
     end
 
     :ok
+  end
+
+  def ping_on_cpu!(peer_ip, count, cpu) do
+    case System.find_executable("taskset") do
+      nil ->
+        ping!(peer_ip, count)
+
+      taskset ->
+        {out, status} =
+          System.cmd(
+            taskset,
+            ["-c", Integer.to_string(cpu), "ping", "-c", Integer.to_string(count), "-i", "0.01", "-W", "2", peer_ip],
+            stderr_to_stdout: true
+          )
+
+        if status != 0 do
+          raise("taskset ping failed (exit #{status}): #{out}")
+        end
+
+        :ok
+    end
   end
 
   def decode_stats(<<packets::little-64, bytes::little-64, version::little-32, tag::little-32>>) do
@@ -602,4 +624,227 @@ IO.puts(
 H.assert!(fd_delta == 0, "expected 0 FD leak across 5x :kill, got delta=#{fd_delta}")
 IO.puts("PROOF 6: PASS")
 
-IO.puts("\n=== ALL 6 LIVE PROOFS PASSED ===")
+# ---------------------------------------------------------------------------
+# PROOF 7: enable_stats: false Default + Dynamic Runtime Toggle
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 7: enable_stats: false Default + Dynamic Runtime Toggle ---")
+{:ok, stats_elf, _} = Compiler.Pure.xdp_packet_counter(name: "pure_stats_toggle", map_name: "pkt_cnt")
+{:ok, stats_srv} = Refract.attach(stats_elf, {:xdp, ifname}, program: "pure_stats_toggle")
+
+{:ok, st_init} = Refract.status(stats_srv)
+H.ping!(peer_ip, 5)
+{:ok, st_off} = Refract.status(stats_srv)
+{:ok, <<cnt_off::little-64>>} = Server.map_lookup(stats_srv, "pkt_cnt", <<0::little-32>>)
+
+:ok = Refract.enable_stats(stats_srv)
+H.ping!(peer_ip, 5)
+{:ok, st_on} = Refract.status(stats_srv)
+{:ok, <<cnt_on::little-64>>} = Server.map_lookup(stats_srv, "pkt_cnt", <<0::little-32>>)
+
+:ok = Refract.disable_stats(stats_srv)
+run_cnt_at_disable = st_on.program.run_cnt
+H.ping!(peer_ip, 5)
+{:ok, st_off2} = Refract.status(stats_srv)
+{:ok, <<cnt_off2::little-64>>} = Server.map_lookup(stats_srv, "pkt_cnt", <<0::little-32>>)
+:ok = Refract.stop(stats_srv)
+
+IO.puts(
+  "stats default=#{st_init.stats_enabled} (run_cnt=#{st_off.program.run_cnt}, pkt_cnt=#{cnt_off}) -> " <>
+    "enabled=#{st_on.stats_enabled} (run_cnt=#{st_on.program.run_cnt}, pkt_cnt=#{cnt_on}) -> " <>
+    "disabled=#{st_off2.stats_enabled} (run_cnt=#{st_off2.program.run_cnt}, pkt_cnt=#{cnt_off2})"
+)
+
+H.assert!(st_init.stats_enabled == false, "enable_stats must default to false")
+H.assert!(st_off.program.run_cnt == 0, "run_cnt must stay 0 while stats disabled")
+H.assert!(cnt_off >= 5, "packets must still be counted while stats disabled")
+H.assert!(st_on.stats_enabled == true, "enable_stats/1 must set stats_enabled=true")
+H.assert!(st_on.program.run_cnt >= 5, "run_cnt must increment after enable_stats/1")
+H.assert!(st_off2.stats_enabled == false, "disable_stats/1 must set stats_enabled=false")
+H.assert!(st_off2.program.run_cnt == run_cnt_at_disable, "run_cnt must freeze after disable_stats/1")
+H.assert!(cnt_off2 >= cnt_on + 5, "packets must continue incrementing after disable_stats/1")
+IO.puts("PROOF 7: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 8: Bounded Packed-Binary RingBuf Mode with Cooperative Yielding
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 8: Bounded Packed-Binary RingBuf Mode ---")
+parent = self()
+
+{:ok, packed_srv} =
+  Refract.attach(
+    v1_elf,
+    {:xdp, ifname},
+    program: "xdp_monitor",
+    ringbuf_map: "events_rb",
+    ringbuf_mode: :packed,
+    ringbuf_max_events: 4,
+    on_event: fn count, packed_bin -> send(parent, {:packed_batch, count, packed_bin}) end
+  )
+
+H.ping!(peer_ip, 20)
+
+packed_seqs =
+  Stream.repeatedly(fn ->
+    receive do
+      {:packed_batch, count, bin} ->
+        decoded = RingBuf.decode_packed(bin)
+        H.assert!(length(decoded) == count, "packed count must match decoded length")
+
+        {folded_cnt, seqs} =
+          RingBuf.fold_packed(bin, {0, []}, fn sample, {c, acc} ->
+            ev = H.decode_event(sample)
+            {c + 1, [ev.seq | acc]}
+          end)
+
+        H.assert!(folded_cnt == count, "fold_packed count must match packed count")
+        Enum.reverse(seqs)
+    after
+      250 -> :done
+    end
+  end)
+  |> Enum.take_while(&(&1 != :done))
+  |> List.flatten()
+
+{:ok, packed_st} = Refract.status(packed_srv)
+{:ok, packed_s0_bin} = Server.map_lookup(packed_srv, "stats_map", <<0::little-32>>)
+packed_s0 = H.decode_stats(packed_s0_bin)
+:ok = Refract.stop(packed_srv)
+
+expected_seqs = Enum.to_list(1..packed_s0.packets)
+
+IO.puts(
+  "packed mode: packets=#{packed_s0.packets} decoded=#{length(packed_seqs)} " <>
+    "select_wakeups=#{packed_st.select_wakeups} drain_yields=#{packed_st.drain_yields}"
+)
+
+H.assert!(packed_st.ringbuf_mode == :packed, "ringbuf_mode must be :packed")
+H.assert!(packed_seqs == expected_seqs, "packed ringbuf sequences must be 1..N with zero gaps/dups")
+IO.puts("PROOF 8: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 9: Native PERCPU_ARRAY Support (Pure-Elixir Lock-Free Counter)
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 9: Native PERCPU_ARRAY Multi-CPU Counter ---")
+{:ok, ncpus} = BpfMap.num_possible_cpus()
+{:ok, pcpu_elf, pcpu_compile_us} =
+  Compiler.Pure.xdp_percpu_packet_counter(name: "pure_pcpu_xdp", map_name: "pcpu_cnt", max_entries: 2)
+
+{:ok, pcpu_srv} = Refract.attach(pcpu_elf, {:xdp, ifname}, program: "pure_pcpu_xdp")
+
+# Verify update_percpu (list and broadcast), lookup_percpu, and lookup_percpu_sum_u64
+init_vals = for i <- 1..ncpus, do: <<i::little-64>>
+:ok = Server.map_update_percpu(pcpu_srv, "pcpu_cnt", <<1::little-32>>, init_vals)
+{:ok, read_back} = Server.map_lookup_percpu(pcpu_srv, "pcpu_cnt", <<1::little-32>>)
+{:ok, read_sum} = Server.map_lookup_percpu_sum_u64(pcpu_srv, "pcpu_cnt", <<1::little-32>>)
+expected_tri = div(ncpus * (ncpus + 1), 2)
+H.assert!(read_back == init_vals, "lookup_percpu must return exact per-CPU binaries")
+H.assert!(read_sum == expected_tri, "lookup_percpu_sum_u64 must equal exact sum #{expected_tri}")
+
+# Broadcast zero across all CPUs on key 0, then drive traffic from distinct CPUs
+:ok = Server.map_update_percpu(pcpu_srv, "pcpu_cnt", <<0::little-32>>, <<0::little-64>>)
+cpu_a = min(4, ncpus - 1)
+cpu_b = if ncpus > 5, do: 5, else: max(0, cpu_a - 1)
+H.ping_on_cpu!(peer_ip, 10, cpu_a)
+H.ping_on_cpu!(peer_ip, 10, cpu_b)
+
+{:ok, per_cpu_bins} = Server.map_lookup_percpu(pcpu_srv, "pcpu_cnt", <<0::little-32>>)
+{:ok, total_u64} = Server.map_lookup_percpu_sum_u64(pcpu_srv, "pcpu_cnt", <<0::little-32>>)
+per_cpu_counts = Enum.map(per_cpu_bins, fn <<v::little-64>> -> v end)
+:ok = Refract.stop(pcpu_srv)
+
+IO.puts(
+  "PERCPU_ARRAY (ncpus=#{ncpus}, compile=#{pcpu_compile_us} us): " <>
+    "per_cpu=#{inspect(per_cpu_counts)} sum_u64=#{total_u64}"
+)
+
+H.assert!(length(per_cpu_counts) == ncpus, "lookup_percpu length must equal num_possible_cpus")
+H.assert!(Enum.sum(per_cpu_counts) == total_u64, "lookup_percpu_sum_u64 must match Elixir sum")
+H.assert!(total_u64 >= 20, "expected >= 20 total packets across CPUs, got #{total_u64}")
+IO.puts("PROOF 9: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 10: /sys/fs/bpf Pinning Zero-Drop :kill Crash Recovery + Takeover
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 10: /sys/fs/bpf Pinning Zero-Drop :kill Crash Recovery ---")
+pin_dir = "/sys/fs/bpf/refract_live_verify_pin"
+
+{:ok, pin_v1_elf, _} =
+  Compiler.Pure.xdp_packet_counter(name: "pure_pin_v1", map_name: "pkt_cnt", max_entries: 1)
+
+{:ok, pin_v2_elf, _} =
+  Compiler.Pure.xdp_packet_counter(name: "pure_pin_v2", map_name: "pkt_cnt", max_entries: 1)
+
+{:ok, pin_srv1} =
+  Refract.start(
+    elf: pin_v1_elf,
+    program: "pure_pin_v1",
+    attach: {:xdp, ifname},
+    pin_dir: pin_dir
+  )
+
+{:ok, pin_st1} = Refract.status(pin_srv1)
+pinned_link_id = pin_st1.link.id
+H.ping!(peer_ip, 10)
+{:ok, <<cnt_before_kill::little-64>>} = Server.map_lookup(pin_srv1, "pkt_cnt", <<0::little-32>>)
+
+# Verify direct pinned map handle lookup
+{:ok, pmap_handle} = BpfMap.open_pinned(Path.join(pin_dir, "map_pkt_cnt"))
+{:ok, <<pmap_cnt::little-64>>} = BpfMap.lookup(pmap_handle, <<0::little-32>>)
+:ok = BpfMap.close(pmap_handle)
+H.assert!(pmap_cnt == cnt_before_kill, "open_pinned map must match server map_lookup")
+
+# Brutally kill Server 1 (terminate/2 does NOT run; link_dtor closes FD without unpinning)
+pin_mon = Process.monitor(pin_srv1)
+Process.exit(pin_srv1, :kill)
+
+receive do
+  {:DOWN, ^pin_mon, :process, ^pin_srv1, :killed} -> :ok
+after
+  2_000 -> raise("pin_srv1 did not exit on :kill")
+end
+
+H.gc_and_settle()
+{:ok, links_while_dead} = Refract.list_links()
+H.assert!(pinned_link_id in links_while_dead, "pinned link must remain LIVE after :kill")
+
+# Send 10 MORE packets WHILE NO ELIXIR SERVER IS RUNNING!
+H.ping!(peer_ip, 10)
+
+# Start Server 2 adopting the pinned link + map seamlessly
+{:ok, pin_srv2} =
+  Refract.start_link(
+    elf: pin_v1_elf,
+    program: "pure_pin_v1",
+    attach: {:xdp, ifname},
+    pin_dir: pin_dir
+  )
+
+{:ok, pin_st2} = Refract.status(pin_srv2)
+{:ok, <<cnt_after_adopt::little-64>>} = Server.map_lookup(pin_srv2, "pkt_cnt", <<0::little-32>>)
+
+# Hot-swap adopted server to v2 and send 10 more packets
+{:ok, pin_swap_meta} = Refract.hot_swap(pin_srv2, pin_v2_elf)
+H.ping!(peer_ip, 10)
+{:ok, <<cnt_after_swap::little-64>>} = Server.map_lookup(pin_srv2, "pkt_cnt", <<0::little-32>>)
+
+:ok = Refract.unpin_and_stop(pin_srv2)
+H.gc_and_settle()
+{:ok, links_after_unpin} = Refract.list_links()
+
+IO.puts(
+  "Pinning crash recovery: link_id=#{pinned_link_id} -> #{pin_st2.link.id} (SAME, adopted=#{pin_st2.adopted}), " <>
+    "pkt_cnt: before_kill=#{cnt_before_kill} -> after_adopt=#{cnt_after_adopt} (+#{cnt_after_adopt - cnt_before_kill} while dead) -> " <>
+    "after_v2_swap=#{cnt_after_swap}, swap_link_id=#{pin_swap_meta.link_id}, " <>
+    "unpinned_gone=#{pinned_link_id not in links_after_unpin}"
+)
+
+H.assert!(pin_st2.adopted == true, "Server 2 must adopt existing pinned link")
+H.assert!(pin_st2.link.id == pinned_link_id, "adopted link_id must match pre-crash link_id")
+H.assert!(cnt_after_adopt >= cnt_before_kill + 10, "zero packets lost while server was dead")
+H.assert!(pin_swap_meta.link_id == pinned_link_id, "hot_swap on adopted server must preserve link_id")
+H.assert!(cnt_after_swap >= cnt_after_adopt + 10, "counter must continue after hot_swap on adopted server")
+H.assert!(pinned_link_id not in links_after_unpin, "unpin_and_stop must detach pinned link")
+H.assert!(not File.exists?(pin_dir), "unpin_and_stop must remove empty pin_dir")
+IO.puts("PROOF 10: PASS")
+
+IO.puts("\n=== ALL 10 LIVE PROOFS PASSED ===")

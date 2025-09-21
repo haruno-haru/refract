@@ -66,10 +66,50 @@ defmodule Refract.Link do
   end
 
   @doc """
-  Destroys and detaches a `bpf_link` resource via `bpf_link__destroy`.
+  Destroys a `bpf_link` resource handle via `bpf_link__destroy`.
+
+  For unpinned links this detaches the program from the kernel hook. For links
+  pinned in `/sys/fs/bpf/`, only the userspace file descriptor is closed while
+  the pinned kernel link remains active until unpinned.
   """
   def destroy(link) do
     Native.link_destroy(link)
+  end
+
+  @doc """
+  Pins a `bpf_link` to `path` under `/sys/fs/bpf/` via `bpf_link__pin`.
+  """
+  def pin(link, path) when is_binary(path) do
+    Native.link_pin(link, path)
+  end
+
+  @doc """
+  Unpins a previously pinned `bpf_link` using its recorded pin path.
+  """
+  def unpin(link) do
+    Native.link_unpin(link, nil)
+  end
+
+  @doc """
+  Unpins a `bpf_link` from `path` under `/sys/fs/bpf/` via `bpf_link__unpin`.
+  """
+  def unpin(link, path) when is_binary(path) do
+    Native.link_unpin(link, path)
+  end
+
+  @doc """
+  Opens an existing pinned `bpf_link` from `path` via `bpf_link__open` and
+  returns an RAII link resource handle.
+  """
+  def open_pinned(path) when is_binary(path) do
+    Native.link_open_pinned(path)
+  end
+
+  @doc """
+  Returns `{:ok, pin_path | nil}` for a link handle.
+  """
+  def pin_path(link) do
+    Native.link_pin_path(link)
   end
 
   @doc """
