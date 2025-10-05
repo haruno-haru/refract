@@ -143,15 +143,6 @@ defmodule RefractTest do
          {:unpin_and_stop, 1},
          {:unpin_and_stop, 2}
        ]},
-      {Compiler.C,
-       [
-         {:ensure_vmlinux_h, 0},
-         {:ensure_vmlinux_h, 1},
-         {:compile, 1},
-         {:compile, 2},
-         {:compile_timed, 1},
-         {:compile_timed, 2}
-       ]},
       {Compiler.Pure,
        [
          {:compile, 1},
@@ -195,6 +186,30 @@ defmodule RefractTest do
     assert {:error, {:invalid_ringbuf_max_events, 0}} = Server.start(ringbuf_max_events: 0)
     assert {:error, {:invalid_ringbuf_max_bytes, 0}} = Server.start(ringbuf_max_bytes: 0)
     assert {:error, {:invalid_pin_dir, ""}} = Server.start(pin_dir: "")
+  end
+
+  test "C compiler entrypoints return actionable missing_optional_package error without :refract_c" do
+    c_mod = Module.concat([Refract, "Compiler", "C"])
+    assert c_mod == :"Elixir.Refract.Compiler.C"
+    refute Code.ensure_loaded?(c_mod)
+
+    expected =
+      {:error,
+       {:missing_optional_package, :refract_c,
+        "add {:refract_c, ...} to your deps to compile C eBPF sources"}}
+
+    src = "int xdp_noop(void *ctx) { (void)ctx; return 2; }"
+
+    assert ^expected = Refract.compile_c(src)
+    assert ^expected = Refract.compile_c(src, vmlinux: false)
+    assert ^expected = Refract.compile_c_timed(src)
+    assert ^expected = Refract.compile_c_timed(src, vmlinux: false)
+    assert ^expected = Refract.ensure_vmlinux_h()
+    assert ^expected = Refract.ensure_vmlinux_h([])
+    assert ^expected = Server.start(c: src)
+    assert ^expected = Server.start(c_source: src)
+    assert ^expected = Refract.attach({:c, src}, :none)
+    assert ^expected = Refract.attach({:c_source, src}, :none)
   end
 
   if :os.type() == {:unix, :linux} do

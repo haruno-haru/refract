@@ -1,6 +1,7 @@
-# End-to-end live verification script for Refract on Linux.
+# End-to-end live verification script for Refract (:refract + :refract_c) on Linux.
 #
-# Run inside an isolated network namespace with a veth pair (never attach to a host NIC):
+# Run from refract_c/ inside an isolated network namespace with a veth pair (never attach to a host NIC):
+#   cd refract_c
 #   sudo nsenter --net=/var/run/netns/refract_test \
 #     mix run examples/live_verify.exs --ifname veth0 --peer-ip 192.0.2.2
 

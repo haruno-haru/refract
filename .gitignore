@@ -1,7 +1,7 @@
-/_build/
-/deps/
-/doc/
-/priv/*.so
+_build/
+deps/
+doc/
+priv/*.so
 erl_crash.dump
 *.ez
 *.beam

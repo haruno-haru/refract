@@ -31,7 +31,7 @@ defmodule Mix.Tasks.Compile.RefractNif do
   def run(_args) do
     case :os.type() do
       {:unix, :linux} ->
-        {out, status} = System.cmd("make", [], stderr_to_stdout: true)
+        {out, status} = System.cmd("make", [], cd: project_dir(), stderr_to_stdout: true)
         if out != "", do: IO.write(out)
 
         if status == 0 do
@@ -50,11 +50,18 @@ defmodule Mix.Tasks.Compile.RefractNif do
   def clean do
     case :os.type() do
       {:unix, :linux} ->
-        System.cmd("make", ["clean"], stderr_to_stdout: true)
+        System.cmd("make", ["clean"], cd: project_dir(), stderr_to_stdout: true)
         :ok
 
       _other ->
         :ok
+    end
+  end
+
+  defp project_dir do
+    case Mix.Project.project_file() do
+      nil -> File.cwd!()
+      path -> Path.dirname(path)
     end
   end
 end

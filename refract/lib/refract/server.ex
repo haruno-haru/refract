@@ -59,7 +59,8 @@ defmodule Refract.Server do
   Starts a linked `Refract.Server`.
 
   Options:
-    * `:elf` | `:c_source` | `:pure_spec` - program source (required)
+    * `:elf` | `:pure_spec` | `:c` | `:c_source` - program source (required;
+      `:c` / `:c_source` requires the optional `:refract_c` package)
     * `:program` - program function name (defaults to first program in object)
     * `:attach` - `{:xdp, ifname_or_index}` | `{:tcx, ifname_or_index, :ingress | :egress}`
       | `{:tracepoint, category, name}` | `:none`
@@ -76,7 +77,7 @@ defmodule Refract.Server do
       and zero-packet-drop crash/restart adoption
     * `:reuse_maps` - map of `%{map_name => fd_or_source}` before load
     * `:open_opts` - map passed to `object_open_mem/2`
-    * `:compile_opts` - keyword opts passed to `Refract.Compiler.C`
+    * `:compile_opts` - keyword opts forwarded to the optional `:refract_c` compiler
     * `:name` - optional GenServer registered name
   """
   def start_link(opts) when is_list(opts) do
@@ -787,6 +788,7 @@ defmodule Refract.Server do
 
   defp normalize_source(bin) when is_binary(bin), do: [elf: bin]
   defp normalize_source({:elf, bin}) when is_binary(bin), do: [elf: bin]
+  defp normalize_source({:c, src}) when is_binary(src), do: [c_source: src]
   defp normalize_source({:c_source, src}) when is_binary(src), do: [c_source: src]
   defp normalize_source({:pure_spec, spec}) when is_map(spec), do: [pure_spec: spec]
   defp normalize_source(opts) when is_list(opts), do: opts
@@ -797,7 +799,10 @@ defmodule Refract.Server do
         {:ok, opts[:elf], 0}
 
       is_binary(opts[:c_source]) ->
-        Compiler.C.compile_timed(opts[:c_source], compile_opts)
+        Refract.compile_c_timed(opts[:c_source], compile_opts)
+
+      is_binary(opts[:c]) ->
+        Refract.compile_c_timed(opts[:c], compile_opts)
 
       is_map(opts[:pure_spec]) ->
         Compiler.Pure.compile_timed(opts[:pure_spec])
