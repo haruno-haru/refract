@@ -38,6 +38,30 @@ defmodule Refract.Telemetry do
   end
 
   @doc """
+  Dumps the kernel-translated eBPF instructions (`xlated`) and native JIT
+  machine code (`jited`) for a loaded program via `bpf_prog_get_info_by_fd`.
+  """
+  def prog_dump(object, prog_name) when is_binary(prog_name) do
+    Native.prog_dump(object, prog_name)
+  end
+
+  @doc """
+  Dumps `xlated` and `jited` program binaries by kernel program ID.
+  """
+  def prog_dump_by_id(id) when is_integer(id) and id >= 0 do
+    Native.prog_dump_by_id(id)
+  end
+
+  @doc """
+  Executes a loaded eBPF program directly via `BPF_PROG_TEST_RUN`.
+
+  Delegates to `Refract.TestRun.run/4`.
+  """
+  defdelegate prog_test_run(object, prog_name, data_in, opts \\ []),
+    to: Refract.TestRun,
+    as: :run
+
+  @doc """
   Returns link metadata (`id`, `type`, `type_id`, `prog_id`) for a link
   resource.
   """

@@ -11,7 +11,9 @@ defmodule Refract.Link do
 
     * `:none` -> `{:ok, nil}`
     * `{:xdp, ifname_or_index}`
+    * `{:xdp, ifname_or_index, opts}`
     * `{:tcx, ifname_or_index, :ingress | :egress}`
+    * `{:tcx, ifname_or_index, :ingress | :egress, opts}`
     * `{:tracepoint, category, name}`
   """
   def attach(_object, _prog_name, :none), do: {:ok, nil}
@@ -20,9 +22,18 @@ defmodule Refract.Link do
     attach_xdp(object, prog_name, ifspec)
   end
 
+  def attach(object, prog_name, {:xdp, ifspec, opts}) when is_list(opts) do
+    attach_xdp(object, prog_name, ifspec, opts)
+  end
+
   def attach(object, prog_name, {:tcx, ifspec, direction})
       when direction in [:ingress, :egress] do
     attach_tcx(object, prog_name, ifspec, direction)
+  end
+
+  def attach(object, prog_name, {:tcx, ifspec, direction, opts})
+      when direction in [:ingress, :egress] and is_list(opts) do
+    attach_tcx(object, prog_name, ifspec, direction, opts)
   end
 
   def attach(object, prog_name, {:tracepoint, category, name}) do
@@ -39,6 +50,53 @@ defmodule Refract.Link do
   end
 
   @doc """
+  Attaches an XDP program with explicit attachment mode and exclusivity guard.
+
+  Options:
+    * `:mode` - `:auto` (default: try `:native` `XDP_FLAGS_DRV_MODE`, falling
+      back to `:generic` `XDP_FLAGS_SKB_MODE` on `:eopnotsupp` / `:enotsup` /
+      `:einval`), `:native`, `:generic`, or `:hw`
+    * `:exclusive` - `true` (default) returns `{:error, {:xdp_busy, message}}`
+      when another XDP program is already attached on `ifindex` instead of
+      silently clobbering it; `false` returns the underlying kernel error
+  """
+  def attach_xdp(object, prog_name, ifname_or_index, opts)
+      when is_binary(prog_name) and is_list(opts) do
+    with {:ok, _validated} <- validate_xdp_opts(opts),
+         {:ok, ifindex} <- resolve_ifindex(ifname_or_index) do
+      attach_xdp_with_runner(ifindex, opts, fn mode ->
+        Native.attach_xdp_opts(object, prog_name, ifindex, mode)
+      end)
+    end
+  end
+
+  @doc """
+  Executes the XDP mode fallback and exclusivity policy against a supplied
+  `attach_fn.(mode)` callback.
+  """
+  def attach_xdp_with_runner(ifindex, opts, attach_fn)
+      when is_integer(ifindex) and ifindex > 0 and is_list(opts) and is_function(attach_fn, 1) do
+    with {:ok, %{mode: mode, exclusive: exclusive}} <- validate_xdp_opts(opts) do
+      case mode do
+        :auto ->
+          case attach_fn.(:native) do
+            {:ok, _link} = ok ->
+              ok
+
+            {:error, reason} when reason in [:eopnotsupp, :enotsup, :einval] ->
+              attach_fn.(:generic) |> map_xdp_result(ifindex, exclusive)
+
+            other ->
+              map_xdp_result(other, ifindex, exclusive)
+          end
+
+        explicit_mode ->
+          attach_fn.(explicit_mode) |> map_xdp_result(ifindex, exclusive)
+      end
+    end
+  end
+
+  @doc """
   Attaches a TCX program (`:ingress` or `:egress`) to a network interface given
   by name or ifindex.
   """
@@ -46,6 +104,50 @@ defmodule Refract.Link do
       when is_binary(prog_name) and direction in [:ingress, :egress] do
     with {:ok, ifindex} <- resolve_ifindex(ifname_or_index) do
       Native.attach_tcx(object, prog_name, ifindex, direction)
+    end
+  end
+
+  @doc """
+  Attaches a TCX program (`:ingress` or `:egress`) with explicit chain ordering
+  options.
+
+  Options:
+    * `:position` - `:last` (default), `:first`, `{:before, link_or_fd}`, or
+      `{:after, link_or_fd}`
+  """
+  def attach_tcx(object, prog_name, ifname_or_index, direction, opts)
+      when is_binary(prog_name) and direction in [:ingress, :egress] and is_list(opts) do
+    with {:ok, {position_atom, relative}} <- normalize_tcx_opts(opts),
+         {:ok, ifindex} <- resolve_ifindex(ifname_or_index) do
+      Native.attach_tcx_opts(object, prog_name, ifindex, direction, position_atom, relative)
+    end
+  end
+
+  @doc """
+  Validates and normalizes `attach_tcx/5` options into `{:ok, {pos_atom, rel}}`.
+  """
+  def normalize_tcx_opts(opts) when is_list(opts) do
+    case check_allowed_keys(opts, [:position], :invalid_tcx_option) do
+      :ok ->
+        case Keyword.get(opts, :position, :last) do
+          :first ->
+            {:ok, {:first, nil}}
+
+          :last ->
+            {:ok, {:last, nil}}
+
+          {:before, rel} when is_reference(rel) or (is_integer(rel) and rel > 0) ->
+            {:ok, {:before, rel}}
+
+          {:after, rel} when is_reference(rel) or (is_integer(rel) and rel > 0) ->
+            {:ok, {:after, rel}}
+
+          other ->
+            {:error, {:invalid_tcx_position, other}}
+        end
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -135,4 +237,35 @@ defmodule Refract.Link do
 
   defp resolve_ifindex(idx) when is_integer(idx) and idx > 0, do: {:ok, idx}
   defp resolve_ifindex(name) when is_binary(name), do: Native.if_nametoindex(name)
+
+  defp validate_xdp_opts(opts) do
+    with :ok <- check_allowed_keys(opts, [:mode, :exclusive], :invalid_xdp_option),
+         {:ok, mode} <- validate_xdp_mode(Keyword.get(opts, :mode, :auto)),
+         {:ok, exclusive} <- validate_xdp_exclusive(Keyword.get(opts, :exclusive, true)) do
+      {:ok, %{mode: mode, exclusive: exclusive}}
+    end
+  end
+
+  defp validate_xdp_mode(mode) when mode in [:auto, :native, :generic, :hw], do: {:ok, mode}
+  defp validate_xdp_mode(other), do: {:error, {:invalid_xdp_mode, other}}
+
+  defp validate_xdp_exclusive(val) when is_boolean(val), do: {:ok, val}
+  defp validate_xdp_exclusive(other), do: {:error, {:invalid_xdp_exclusive, other}}
+
+  defp map_xdp_result({:error, reason}, ifindex, true) when reason in [:ebusy, :eexist] do
+    {:error, {:xdp_busy, "another XDP program is already attached on ifindex #{ifindex}"}}
+  end
+
+  defp map_xdp_result(other, _ifindex, _exclusive), do: other
+
+  defp check_allowed_keys(opts, allowed, err_tag) do
+    case Enum.find(opts, fn
+           {k, _v} -> k not in allowed
+           _ -> true
+         end) do
+      nil -> :ok
+      {bad_key, _} -> {:error, {err_tag, bad_key}}
+      bad -> {:error, {err_tag, bad}}
+    end
+  end
 end

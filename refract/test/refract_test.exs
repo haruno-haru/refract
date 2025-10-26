@@ -4,9 +4,11 @@ defmodule RefractTest do
   alias Refract.Compiler
   alias Refract.Link
   alias Refract.Map, as: BpfMap
+  alias Refract.Probe
   alias Refract.RingBuf
   alias Refract.Server
   alias Refract.Telemetry
+  alias Refract.TestRun
 
   test "top-level Refract facade exports expected public API" do
     Code.ensure_loaded!(Refract)
@@ -78,13 +80,34 @@ defmodule RefractTest do
          {:fd, 1},
          {:fd, 2},
          {:info, 1},
-         {:info, 2}
+         {:info, 2},
+         {:lpm_ipv4_key, 1},
+         {:lpm_ipv4_key, 2},
+         {:parse_cidr, 1},
+         {:decode_lpm_ipv4_key, 1},
+         {:format_lpm_ipv4_key, 1},
+         {:put_cidr, 4},
+         {:put_cidr, 5},
+         {:lookup_cidr, 3},
+         {:delete_cidr, 3},
+         {:dump, 1},
+         {:dump, 2},
+         {:dump, 3},
+         {:count_entries, 1},
+         {:count_entries, 2},
+         {:fill_ratio, 1},
+         {:fill_ratio, 2},
+         {:compute_fill_ratio, 2}
        ]},
       {Link,
        [
          {:attach, 3},
          {:attach_xdp, 3},
+         {:attach_xdp, 4},
+         {:attach_xdp_with_runner, 3},
          {:attach_tcx, 4},
+         {:attach_tcx, 5},
+         {:normalize_tcx_opts, 1},
          {:attach_tracepoint, 4},
          {:update_program, 3},
          {:destroy, 1},
@@ -96,6 +119,24 @@ defmodule RefractTest do
          {:info, 1},
          {:info_by_id, 1},
          {:if_nametoindex, 1}
+       ]},
+      {Probe,
+       [
+         {:capabilities, 0},
+         {:parse_kernel_release, 1},
+         {:parse_cap_eff, 1},
+         {:check_requirement, 2},
+         {:format_diagnostic, 2},
+         {:version_at_least?, 2}
+       ]},
+      {TestRun,
+       [
+         {:run, 3},
+         {:run, 4},
+         {:decode_xdp_action, 1},
+         {:clamp_data_out_size, 1},
+         {:clamp_data_out_size, 2},
+         {:normalize_opts, 1}
        ]},
       {RingBuf,
        [
@@ -117,6 +158,10 @@ defmodule RefractTest do
          {:disable_runtime_stats, 1},
          {:prog_info, 2},
          {:prog_info_by_id, 1},
+         {:prog_dump, 2},
+         {:prog_dump_by_id, 1},
+         {:prog_test_run, 3},
+         {:prog_test_run, 4},
          {:link_info, 1},
          {:link_info_by_id, 1},
          {:list_prog_ids, 0},

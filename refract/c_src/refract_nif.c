@@ -5,7 +5,9 @@
 #include <erl_nif.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/bpf.h>
+#include <linux/if_link.h>
 #include <net/if.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -14,7 +16,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+
+#ifndef BPF_F_TEST_RUN_ON_CPU
+#define BPF_F_TEST_RUN_ON_CPU (1U << 0)
+#endif
+#ifndef BPF_F_BEFORE
+#define BPF_F_BEFORE (1U << 3)
+#endif
+#ifndef BPF_F_AFTER
+#define BPF_F_AFTER (1U << 4)
+#endif
+#ifndef BPF_F_LINK
+#define BPF_F_LINK (1U << 13)
+#endif
 
 #define DEFAULT_LOG_BUF_SIZE (256u * 1024u)
 #define MAX_LOG_BUF_SIZE (16u * 1024u * 1024u)
@@ -26,6 +43,9 @@
 #define RINGBUF_PACK_RETAIN_CAP (512u * 1024u)
 #define PERCPU_STACK_BUF_SIZE 4096u
 #define PIN_PATH_MAX 512u
+#define MAX_TEST_RUN_DATA_SIZE (1u * 1024u * 1024u)
+#define TEST_RUN_OUT_HEADROOM 256u
+#define MAX_PROG_DUMP_BYTES (16u * 1024u * 1024u)
 
 /* Cached atoms initialized in on_load */
 static ERL_NIF_TERM am_ok;
@@ -41,6 +61,14 @@ static ERL_NIF_TERM am_not_found;
 static ERL_NIF_TERM am_bad_size;
 static ERL_NIF_TERM am_ingress;
 static ERL_NIF_TERM am_egress;
+static ERL_NIF_TERM am_default;
+static ERL_NIF_TERM am_native;
+static ERL_NIF_TERM am_generic;
+static ERL_NIF_TERM am_hw;
+static ERL_NIF_TERM am_first;
+static ERL_NIF_TERM am_last;
+static ERL_NIF_TERM am_before;
+static ERL_NIF_TERM am_after;
 
 /* Map keys */
 static ERL_NIF_TERM am_object;
@@ -71,6 +99,58 @@ static ERL_NIF_TERM am_prog_id;
 static ERL_NIF_TERM am_key_size;
 static ERL_NIF_TERM am_value_size;
 static ERL_NIF_TERM am_max_entries;
+
+/* Probe, test_run, and prog_dump atoms */
+static ERL_NIF_TERM am_platform;
+static ERL_NIF_TERM am_linux;
+static ERL_NIF_TERM am_supported;
+static ERL_NIF_TERM am_kernel_release;
+static ERL_NIF_TERM am_kernel_version;
+static ERL_NIF_TERM am_btf_available;
+static ERL_NIF_TERM am_jit_enabled;
+static ERL_NIF_TERM am_euid;
+static ERL_NIF_TERM am_cap_eff;
+static ERL_NIF_TERM am_cap_bpf;
+static ERL_NIF_TERM am_cap_net_admin;
+static ERL_NIF_TERM am_cap_perfmon;
+static ERL_NIF_TERM am_cap_sys_admin;
+static ERL_NIF_TERM am_rlimit_memlock;
+static ERL_NIF_TERM am_soft;
+static ERL_NIF_TERM am_hard;
+static ERL_NIF_TERM am_infinity;
+static ERL_NIF_TERM am_bpf_token_supported;
+static ERL_NIF_TERM am_progs;
+static ERL_NIF_TERM am_links;
+static ERL_NIF_TERM am_array;
+static ERL_NIF_TERM am_hash;
+static ERL_NIF_TERM am_lru_hash;
+static ERL_NIF_TERM am_percpu_array;
+static ERL_NIF_TERM am_percpu_hash;
+static ERL_NIF_TERM am_lpm_trie;
+static ERL_NIF_TERM am_ringbuf;
+static ERL_NIF_TERM am_xdp;
+static ERL_NIF_TERM am_sched_cls;
+static ERL_NIF_TERM am_tracepoint;
+static ERL_NIF_TERM am_xdp_link;
+static ERL_NIF_TERM am_tcx;
+static ERL_NIF_TERM am_link_update;
+static ERL_NIF_TERM am_lookup_batch;
+static ERL_NIF_TERM am_enable_stats;
+static ERL_NIF_TERM am_repeat;
+static ERL_NIF_TERM am_data_out_size;
+static ERL_NIF_TERM am_cpu;
+static ERL_NIF_TERM am_retval;
+static ERL_NIF_TERM am_action;
+static ERL_NIF_TERM am_duration_ns;
+static ERL_NIF_TERM am_data_out;
+static ERL_NIF_TERM am_aborted;
+static ERL_NIF_TERM am_drop;
+static ERL_NIF_TERM am_pass;
+static ERL_NIF_TERM am_tx;
+static ERL_NIF_TERM am_redirect;
+static ERL_NIF_TERM am_raw;
+static ERL_NIF_TERM am_xlated;
+static ERL_NIF_TERM am_jited;
 
 /* Resource types */
 static ErlNifResourceType *object_res_type = NULL;
@@ -119,8 +199,21 @@ typedef struct {
 typedef struct {
     ErlNifMutex *lock;
     struct bpf_link *link;
+    int raw_fd;
+    char *raw_pin_path;
     int pinned;
 } LinkRes;
+
+static int link_is_open_locked(const LinkRes *res) {
+    return (res->link != NULL) || (res->raw_fd >= 0);
+}
+
+static int link_get_fd_locked(const LinkRes *res) {
+    if (res->link != NULL) {
+        return bpf_link__fd(res->link);
+    }
+    return res->raw_fd;
+}
 
 typedef enum {
     RB_CONSUME_NONE = 0,
@@ -290,6 +383,44 @@ static ERL_NIF_TERM link_type_to_atom(ErlNifEnv *env, uint32_t type) {
     }
 }
 
+static ERL_NIF_TERM map_type_to_atom(ErlNifEnv *env, uint32_t type) {
+    switch (type) {
+        case BPF_MAP_TYPE_HASH: return am_hash;
+        case BPF_MAP_TYPE_ARRAY: return am_array;
+        case BPF_MAP_TYPE_PROG_ARRAY: return enif_make_atom(env, "prog_array");
+        case BPF_MAP_TYPE_PERF_EVENT_ARRAY: return enif_make_atom(env, "perf_event_array");
+        case BPF_MAP_TYPE_PERCPU_HASH: return am_percpu_hash;
+        case BPF_MAP_TYPE_PERCPU_ARRAY: return am_percpu_array;
+        case BPF_MAP_TYPE_STACK_TRACE: return enif_make_atom(env, "stack_trace");
+        case BPF_MAP_TYPE_CGROUP_ARRAY: return enif_make_atom(env, "cgroup_array");
+        case BPF_MAP_TYPE_LRU_HASH: return am_lru_hash;
+        case BPF_MAP_TYPE_LRU_PERCPU_HASH: return enif_make_atom(env, "lru_percpu_hash");
+        case BPF_MAP_TYPE_LPM_TRIE: return am_lpm_trie;
+        case BPF_MAP_TYPE_ARRAY_OF_MAPS: return enif_make_atom(env, "array_of_maps");
+        case BPF_MAP_TYPE_HASH_OF_MAPS: return enif_make_atom(env, "hash_of_maps");
+        case BPF_MAP_TYPE_DEVMAP: return enif_make_atom(env, "devmap");
+        case BPF_MAP_TYPE_SOCKMAP: return enif_make_atom(env, "sockmap");
+        case BPF_MAP_TYPE_CPUMAP: return enif_make_atom(env, "cpumap");
+        case BPF_MAP_TYPE_XSKMAP: return enif_make_atom(env, "xskmap");
+        case BPF_MAP_TYPE_SOCKHASH: return enif_make_atom(env, "sockhash");
+        case BPF_MAP_TYPE_QUEUE: return enif_make_atom(env, "queue");
+        case BPF_MAP_TYPE_STACK: return enif_make_atom(env, "stack");
+        case BPF_MAP_TYPE_RINGBUF: return am_ringbuf;
+        default: return enif_make_atom(env, "unknown");
+    }
+}
+
+static ERL_NIF_TERM xdp_action_to_term(ErlNifEnv *env, uint32_t retval) {
+    switch (retval) {
+        case XDP_ABORTED: return am_aborted;
+        case XDP_DROP: return am_drop;
+        case XDP_PASS: return am_pass;
+        case XDP_TX: return am_tx;
+        case XDP_REDIRECT: return am_redirect;
+        default: return enif_make_tuple2(env, am_raw, enif_make_uint(env, retval));
+    }
+}
+
 static int is_percpu_map_type(uint32_t type) {
     switch (type) {
         case BPF_MAP_TYPE_PERCPU_HASH:
@@ -325,6 +456,18 @@ static int fd_matches_anon_inode(int fd, const char *expected) {
     }
     target[n] = '\0';
     return strcmp(target, expected) == 0;
+}
+
+static int fd_is_bpf_link(int fd) {
+    char proc_fd[64];
+    char target[128];
+    snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc_fd, target, sizeof(target) - 1);
+    if (n < 0) {
+        return 0;
+    }
+    target[n] = '\0';
+    return strcmp(target, "anon_inode:bpf-link") == 0;
 }
 
 static ERL_NIF_TERM combine_diag_logs(ErlNifEnv *env, const char *kernel_log, const char *libbpf_log) {
@@ -380,6 +523,14 @@ static void link_dtor(ErlNifEnv *env, void *obj) {
         }
         bpf_link__destroy(res->link);
         res->link = NULL;
+    }
+    if (res->raw_fd >= 0) {
+        close(res->raw_fd);
+        res->raw_fd = -1;
+    }
+    if (res->raw_pin_path != NULL) {
+        free(res->raw_pin_path);
+        res->raw_pin_path = NULL;
     }
     if (res->lock != NULL) {
         enif_mutex_destroy(res->lock);
@@ -842,6 +993,8 @@ static ERL_NIF_TERM wrap_link_ex(ErlNifEnv *env, struct bpf_link *link, int save
         bpf_link__destroy(link);
         return make_errno_error(env, ENOMEM);
     }
+    memset(lres, 0, sizeof(*lres));
+    lres->raw_fd = -1;
     lres->lock = enif_mutex_create("refract_link");
     if (lres->lock == NULL) {
         bpf_link__destroy(link);
@@ -857,6 +1010,30 @@ static ERL_NIF_TERM wrap_link_ex(ErlNifEnv *env, struct bpf_link *link, int save
 
 static ERL_NIF_TERM wrap_link(ErlNifEnv *env, struct bpf_link *link, int saved_errno) {
     return wrap_link_ex(env, link, saved_errno, 0);
+}
+
+static ERL_NIF_TERM wrap_raw_link_fd(ErlNifEnv *env, int link_fd, int pinned) {
+    if (link_fd < 0) {
+        return make_errno_error(env, -link_fd);
+    }
+    LinkRes *lres = (LinkRes *)enif_alloc_resource(link_res_type, sizeof(LinkRes));
+    if (lres == NULL) {
+        close(link_fd);
+        return make_errno_error(env, ENOMEM);
+    }
+    memset(lres, 0, sizeof(*lres));
+    lres->raw_fd = -1;
+    lres->lock = enif_mutex_create("refract_link");
+    if (lres->lock == NULL) {
+        close(link_fd);
+        enif_release_resource(lres);
+        return make_errno_error(env, ENOMEM);
+    }
+    lres->raw_fd = link_fd;
+    lres->pinned = pinned;
+    ERL_NIF_TERM lterm = enif_make_resource(env, lres);
+    enif_release_resource(lres);
+    return enif_make_tuple2(env, am_ok, lterm);
 }
 
 static ERL_NIF_TERM nif_attach_xdp(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -890,6 +1067,71 @@ static ERL_NIF_TERM nif_attach_xdp(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     enif_mutex_unlock(res->lock);
 
     return wrap_link(env, link, saved_errno);
+}
+
+static ERL_NIF_TERM nif_attach_xdp_opts(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ObjectRes *res = NULL;
+    char prog_name[128];
+    int ifindex = 0;
+    if (argc != 4 ||
+        !enif_get_resource(env, argv[0], object_res_type, (void **)&res) ||
+        !inspect_cstr_binary(env, argv[1], prog_name, sizeof(prog_name)) ||
+        !enif_get_int(env, argv[2], &ifindex) || ifindex <= 0) {
+        return enif_make_badarg(env);
+    }
+
+    uint32_t xdp_flags = 0;
+    unsigned int raw_flags = 0;
+    if (enif_is_identical(argv[3], am_default)) {
+        xdp_flags = 0;
+    } else if (enif_is_identical(argv[3], am_native)) {
+        xdp_flags = XDP_FLAGS_DRV_MODE;
+    } else if (enif_is_identical(argv[3], am_generic)) {
+        xdp_flags = XDP_FLAGS_SKB_MODE;
+    } else if (enif_is_identical(argv[3], am_hw)) {
+        xdp_flags = XDP_FLAGS_HW_MODE;
+    } else if (enif_get_uint(env, argv[3], &raw_flags)) {
+        if ((raw_flags & ~XDP_FLAGS_MODES) != 0) {
+            return make_errno_error(env, EINVAL);
+        }
+        uint32_t mode_bits = raw_flags & XDP_FLAGS_MODES;
+        if ((mode_bits & (mode_bits - 1u)) != 0) {
+            return make_errno_error(env, EINVAL);
+        }
+        xdp_flags = raw_flags;
+    } else {
+        return enif_make_badarg(env);
+    }
+
+    enif_mutex_lock(res->lock);
+    if (res->closed || res->obj == NULL) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_closed);
+    }
+    if (!res->loaded) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_not_loaded);
+    }
+    struct bpf_program *prog = bpf_object__find_program_by_name(res->obj, prog_name);
+    if (prog == NULL) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_not_found);
+    }
+    int prog_fd = bpf_program__fd(prog);
+    if (prog_fd < 0) {
+        enif_mutex_unlock(res->lock);
+        return make_errno_error(env, EBADF);
+    }
+    /*
+     * BPF_LINK_CREATE with BPF_XDP is strictly exclusive in Linux net/core/dev.c
+     * (returns -EBUSY if another XDP program or bpf_link is attached) and accepts
+     * only XDP_FLAGS_MODES bits (DRV/SKB/HW or 0).
+     */
+    LIBBPF_OPTS(bpf_link_create_opts, opts, .flags = xdp_flags);
+    int link_fd = bpf_link_create(prog_fd, ifindex, BPF_XDP, &opts);
+    enif_mutex_unlock(res->lock);
+
+    return wrap_raw_link_fd(env, link_fd, 0);
 }
 
 static ERL_NIF_TERM nif_attach_tcx(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -932,6 +1174,123 @@ static ERL_NIF_TERM nif_attach_tcx(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     struct bpf_link *link = bpf_program__attach_tcx(prog, ifindex, &opts);
     int saved_errno = errno;
     enif_mutex_unlock(res->lock);
+
+    return wrap_link(env, link, saved_errno);
+}
+
+static ERL_NIF_TERM nif_attach_tcx_opts(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ObjectRes *res = NULL;
+    char prog_name[128];
+    int ifindex = 0;
+    if (argc != 6 ||
+        !enif_get_resource(env, argv[0], object_res_type, (void **)&res) ||
+        !inspect_cstr_binary(env, argv[1], prog_name, sizeof(prog_name)) ||
+        !enif_get_int(env, argv[2], &ifindex) || ifindex <= 0) {
+        return enif_make_badarg(env);
+    }
+
+    enum bpf_attach_type attach_type;
+    if (enif_is_identical(argv[3], am_ingress)) {
+        attach_type = BPF_TCX_INGRESS;
+    } else if (enif_is_identical(argv[3], am_egress)) {
+        attach_type = BPF_TCX_EGRESS;
+    } else {
+        return enif_make_badarg(env);
+    }
+
+    __u32 flags = 0;
+    int need_relative = 0;
+    if (enif_is_identical(argv[4], am_first)) {
+        flags = BPF_F_BEFORE;
+    } else if (enif_is_identical(argv[4], am_last)) {
+        flags = BPF_F_AFTER;
+    } else if (enif_is_identical(argv[4], am_before)) {
+        flags = BPF_F_BEFORE;
+        need_relative = 1;
+    } else if (enif_is_identical(argv[4], am_after)) {
+        flags = BPF_F_AFTER;
+        need_relative = 1;
+    } else {
+        return enif_make_badarg(env);
+    }
+
+    LinkRes *rel_lres = NULL;
+    int rel_fd_int = 0;
+    if (!need_relative) {
+        if (!enif_is_identical(argv[5], am_nil)) {
+            int zero = -1;
+            if (!enif_get_int(env, argv[5], &zero) || zero != 0) {
+                return enif_make_badarg(env);
+            }
+        }
+    } else {
+        if (enif_get_resource(env, argv[5], link_res_type, (void **)&rel_lres)) {
+            /* Lock rel_lres below before res->lock to match lres->ores order */
+        } else if (enif_get_int(env, argv[5], &rel_fd_int)) {
+            if (rel_fd_int <= 0) {
+                return make_errno_error(env, EBADF);
+            }
+            if (fd_is_bpf_link(rel_fd_int)) {
+                flags |= BPF_F_LINK;
+            }
+        } else {
+            return enif_make_badarg(env);
+        }
+    }
+
+    __u32 relative_fd = 0;
+    if (rel_lres != NULL) {
+        enif_mutex_lock(rel_lres->lock);
+        if (!link_is_open_locked(rel_lres)) {
+            enif_mutex_unlock(rel_lres->lock);
+            return make_error(env, am_closed);
+        }
+        int rfd = link_get_fd_locked(rel_lres);
+        if (rfd < 0) {
+            enif_mutex_unlock(rel_lres->lock);
+            return make_errno_error(env, EBADF);
+        }
+        flags |= BPF_F_LINK;
+        relative_fd = (__u32)rfd;
+    } else if (need_relative) {
+        relative_fd = (__u32)rel_fd_int;
+    }
+
+    enif_mutex_lock(res->lock);
+    if (res->closed || res->obj == NULL) {
+        enif_mutex_unlock(res->lock);
+        if (rel_lres != NULL) {
+            enif_mutex_unlock(rel_lres->lock);
+        }
+        return make_error(env, am_closed);
+    }
+    if (!res->loaded) {
+        enif_mutex_unlock(res->lock);
+        if (rel_lres != NULL) {
+            enif_mutex_unlock(rel_lres->lock);
+        }
+        return make_error(env, am_not_loaded);
+    }
+    struct bpf_program *prog = bpf_object__find_program_by_name(res->obj, prog_name);
+    if (prog == NULL) {
+        enif_mutex_unlock(res->lock);
+        if (rel_lres != NULL) {
+            enif_mutex_unlock(rel_lres->lock);
+        }
+        return make_error(env, am_not_found);
+    }
+    bpf_program__set_expected_attach_type(prog, attach_type);
+    LIBBPF_OPTS(bpf_tcx_opts, opts,
+        .flags = flags,
+        .relative_fd = relative_fd
+    );
+    errno = 0;
+    struct bpf_link *link = bpf_program__attach_tcx(prog, ifindex, &opts);
+    int saved_errno = errno;
+    enif_mutex_unlock(res->lock);
+    if (rel_lres != NULL) {
+        enif_mutex_unlock(rel_lres->lock);
+    }
 
     return wrap_link(env, link, saved_errno);
 }
@@ -983,7 +1342,7 @@ static ERL_NIF_TERM nif_link_update_program(ErlNifEnv *env, int argc, const ERL_
     }
 
     enif_mutex_lock(lres->lock);
-    if (lres->link == NULL) {
+    if (!link_is_open_locked(lres)) {
         enif_mutex_unlock(lres->lock);
         return make_error(env, am_closed);
     }
@@ -1004,7 +1363,17 @@ static ERL_NIF_TERM nif_link_update_program(ErlNifEnv *env, int argc, const ERL_
         enif_mutex_unlock(lres->lock);
         return make_error(env, am_not_found);
     }
-    int err = bpf_link__update_program(lres->link, new_prog);
+    int err = 0;
+    if (lres->link != NULL) {
+        err = bpf_link__update_program(lres->link, new_prog);
+    } else {
+        int new_fd = bpf_program__fd(new_prog);
+        if (new_fd < 0) {
+            err = -EBADF;
+        } else {
+            err = bpf_link_update(lres->raw_fd, new_fd, NULL);
+        }
+    }
     enif_mutex_unlock(ores->lock);
     enif_mutex_unlock(lres->lock);
 
@@ -1020,18 +1389,32 @@ static ERL_NIF_TERM nif_link_destroy(ErlNifEnv *env, int argc, const ERL_NIF_TER
         return enif_make_badarg(env);
     }
     enif_mutex_lock(lres->lock);
-    if (lres->link == NULL) {
+    if (!link_is_open_locked(lres)) {
         enif_mutex_unlock(lres->lock);
         return am_ok;
     }
-    struct bpf_link *link = lres->link;
-    int pinned = lres->pinned;
-    lres->link = NULL;
-    lres->pinned = 0;
-    if (pinned && bpf_link__fd(link) < 0) {
-        bpf_link__disconnect(link);
+    int err = 0;
+    if (lres->link != NULL) {
+        struct bpf_link *link = lres->link;
+        int pinned = lres->pinned;
+        lres->link = NULL;
+        lres->pinned = 0;
+        if (pinned && bpf_link__fd(link) < 0) {
+            bpf_link__disconnect(link);
+        }
+        err = bpf_link__destroy(link);
+    } else {
+        int fd = lres->raw_fd;
+        lres->raw_fd = -1;
+        lres->pinned = 0;
+        if (lres->raw_pin_path != NULL) {
+            free(lres->raw_pin_path);
+            lres->raw_pin_path = NULL;
+        }
+        if (fd >= 0 && close(fd) != 0) {
+            err = -errno;
+        }
     }
-    int err = bpf_link__destroy(link);
     enif_mutex_unlock(lres->lock);
 
     if (err != 0) {
@@ -1051,13 +1434,33 @@ static ERL_NIF_TERM nif_link_pin(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
     }
 
     enif_mutex_lock(lres->lock);
-    if (lres->link == NULL) {
+    if (!link_is_open_locked(lres)) {
         enif_mutex_unlock(lres->lock);
         return make_error(env, am_closed);
     }
-    int err = bpf_link__pin(lres->link, path);
-    if (err == 0) {
-        lres->pinned = 1;
+    int err = 0;
+    if (lres->link != NULL) {
+        err = bpf_link__pin(lres->link, path);
+        if (err == 0) {
+            lres->pinned = 1;
+        }
+    } else {
+        if (lres->raw_pin_path != NULL) {
+            enif_mutex_unlock(lres->lock);
+            return make_errno_error(env, EINVAL);
+        }
+        char *dup = strdup(path);
+        if (dup == NULL) {
+            enif_mutex_unlock(lres->lock);
+            return make_errno_error(env, ENOMEM);
+        }
+        err = bpf_obj_pin(lres->raw_fd, path);
+        if (err == 0) {
+            lres->raw_pin_path = dup;
+            lres->pinned = 1;
+        } else {
+            free(dup);
+        }
     }
     enif_mutex_unlock(lres->lock);
 
@@ -1082,28 +1485,55 @@ static ERL_NIF_TERM nif_link_unpin(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     }
 
     enif_mutex_lock(lres->lock);
-    if (lres->link == NULL) {
+    if (!link_is_open_locked(lres)) {
         enif_mutex_unlock(lres->lock);
         return make_error(env, am_closed);
     }
 
-    const char *cur_pin = bpf_link__pin_path(lres->link);
     int err = 0;
-    if (!has_path) {
-        err = bpf_link__unpin(lres->link);
-    } else if (cur_pin != NULL) {
-        if (strcmp(cur_pin, path) != 0) {
-            enif_mutex_unlock(lres->lock);
-            return make_errno_error(env, EINVAL);
+    if (lres->link != NULL) {
+        const char *cur_pin = bpf_link__pin_path(lres->link);
+        if (!has_path) {
+            err = bpf_link__unpin(lres->link);
+        } else if (cur_pin != NULL) {
+            if (strcmp(cur_pin, path) != 0) {
+                enif_mutex_unlock(lres->lock);
+                return make_errno_error(env, EINVAL);
+            }
+            err = bpf_link__unpin(lres->link);
+        } else {
+            if (unlink(path) != 0) {
+                err = -errno;
+            }
         }
-        err = bpf_link__unpin(lres->link);
+        if (err == 0) {
+            lres->pinned = 0;
+        }
     } else {
-        if (unlink(path) != 0) {
-            err = -errno;
+        if (!has_path) {
+            if (lres->raw_pin_path == NULL) {
+                enif_mutex_unlock(lres->lock);
+                return make_errno_error(env, EINVAL);
+            }
+            if (unlink(lres->raw_pin_path) != 0) {
+                err = -errno;
+            }
+        } else {
+            if (lres->raw_pin_path != NULL && strcmp(lres->raw_pin_path, path) != 0) {
+                enif_mutex_unlock(lres->lock);
+                return make_errno_error(env, EINVAL);
+            }
+            if (unlink(path) != 0) {
+                err = -errno;
+            }
         }
-    }
-    if (err == 0) {
-        lres->pinned = 0;
+        if (err == 0) {
+            if (lres->raw_pin_path != NULL) {
+                free(lres->raw_pin_path);
+                lres->raw_pin_path = NULL;
+            }
+            lres->pinned = 0;
+        }
     }
     enif_mutex_unlock(lres->lock);
 
@@ -1144,11 +1574,11 @@ static ERL_NIF_TERM nif_link_pin_path(ErlNifEnv *env, int argc, const ERL_NIF_TE
         return enif_make_badarg(env);
     }
     enif_mutex_lock(lres->lock);
-    if (lres->link == NULL) {
+    if (!link_is_open_locked(lres)) {
         enif_mutex_unlock(lres->lock);
         return make_error(env, am_closed);
     }
-    const char *p = bpf_link__pin_path(lres->link);
+    const char *p = (lres->link != NULL) ? bpf_link__pin_path(lres->link) : lres->raw_pin_path;
     ERL_NIF_TERM val = (p != NULL) ? make_binary_from_cstr(env, p) : am_nil;
     enif_mutex_unlock(lres->lock);
     return enif_make_tuple2(env, am_ok, val);
@@ -1188,6 +1618,7 @@ static ERL_NIF_TERM map_resolve_error(ErlNifEnv *env, int code) {
 static ERL_NIF_TERM build_map_info_term(ErlNifEnv *env, const struct bpf_map_info *info) {
     ERL_NIF_TERM out = enif_make_new_map(env);
     enif_make_map_put(env, out, am_id, enif_make_uint(env, info->id), &out);
+    enif_make_map_put(env, out, am_type, map_type_to_atom(env, info->type), &out);
     enif_make_map_put(env, out, am_type_id, enif_make_uint(env, info->type), &out);
     enif_make_map_put(env, out, am_key_size, enif_make_uint(env, info->key_size), &out);
     enif_make_map_put(env, out, am_value_size, enif_make_uint(env, info->value_size), &out);
@@ -1921,6 +2352,71 @@ static ERL_NIF_TERM nif_pinned_map_update_percpu(ErlNifEnv *env, int argc, const
     return out;
 }
 
+static ERL_NIF_TERM map_lookup_batch_dup_fd(
+    ErlNifEnv *env,
+    int dup_fd,
+    uint32_t ksz,
+    size_t eff_vsz,
+    unsigned int batch_size,
+    unsigned int max_entries
+) {
+    size_t tok_sz = (ksz < 8u) ? 8u : (size_t)ksz;
+    unsigned char *tok_a = (unsigned char *)calloc(1, tok_sz);
+    unsigned char *tok_b = (unsigned char *)calloc(1, tok_sz);
+    unsigned char *keys = (unsigned char *)calloc(batch_size, ksz);
+    unsigned char *vals = (unsigned char *)calloc(batch_size, eff_vsz);
+    if (!tok_a || !tok_b || !keys || !vals) {
+        free(tok_a);
+        free(tok_b);
+        free(keys);
+        free(vals);
+        close(dup_fd);
+        return make_errno_error(env, ENOMEM);
+    }
+
+    void *in_batch = NULL;
+    void *out_batch = tok_a;
+    unsigned int collected = 0;
+    ERL_NIF_TERM acc = enif_make_list(env, 0);
+    int final_err = 0;
+
+    while (collected < max_entries) {
+        unsigned int remain = max_entries - collected;
+        __u32 count = batch_size;
+        int err = bpf_map_lookup_batch(dup_fd, in_batch, out_batch, keys, vals, &count, NULL);
+        if (err == 0 || err == -ENOENT) {
+            __u32 take = (count < remain) ? count : remain;
+            for (__u32 i = 0; i < take; i++) {
+                ERL_NIF_TERM kterm = make_binary_from_bytes(env, keys + (size_t)i * ksz, ksz);
+                ERL_NIF_TERM vterm = make_binary_from_bytes(env, vals + (size_t)i * eff_vsz, eff_vsz);
+                acc = enif_make_list_cell(env, enif_make_tuple2(env, kterm, vterm), acc);
+            }
+            collected += take;
+            if (err == -ENOENT || count == 0 || collected >= max_entries) {
+                break;
+            }
+            in_batch = out_batch;
+            out_batch = (out_batch == tok_a) ? tok_b : tok_a;
+        } else {
+            final_err = -err;
+            break;
+        }
+    }
+
+    free(tok_a);
+    free(tok_b);
+    free(keys);
+    free(vals);
+    close(dup_fd);
+
+    if (final_err != 0) {
+        return make_errno_error(env, final_err);
+    }
+    ERL_NIF_TERM ordered;
+    enif_make_reverse_list(env, acc, &ordered);
+    return enif_make_tuple2(env, am_ok, ordered);
+}
+
 static ERL_NIF_TERM nif_map_lookup_batch(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     ObjectRes *res = NULL;
     char map_name[128];
@@ -1960,60 +2456,42 @@ static ERL_NIF_TERM nif_map_lookup_batch(ErlNifEnv *env, int argc, const ERL_NIF
         return make_errno_error(env, dup_err);
     }
 
-    size_t tok_sz = (ksz < 8u) ? 8u : (size_t)ksz;
-    unsigned char *tok_a = (unsigned char *)calloc(1, tok_sz);
-    unsigned char *tok_b = (unsigned char *)calloc(1, tok_sz);
-    unsigned char *keys = (unsigned char *)calloc(batch_size, ksz);
-    unsigned char *vals = (unsigned char *)calloc(batch_size, eff_vsz);
-    if (!tok_a || !tok_b || !keys || !vals) {
-        free(tok_a);
-        free(tok_b);
-        free(keys);
-        free(vals);
-        close(dup_fd);
-        return make_errno_error(env, ENOMEM);
+    return map_lookup_batch_dup_fd(env, dup_fd, ksz, eff_vsz, batch_size, max_entries);
+}
+
+static ERL_NIF_TERM nif_pinned_map_lookup_batch(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    PinnedMapRes *res = NULL;
+    unsigned int batch_size = 0;
+    unsigned int max_entries = 0;
+    if (argc != 3 ||
+        !enif_get_resource(env, argv[0], pinned_map_res_type, (void **)&res) ||
+        !enif_get_uint(env, argv[1], &batch_size) ||
+        !enif_get_uint(env, argv[2], &max_entries) ||
+        batch_size == 0 || batch_size > MAX_BATCH_SIZE || max_entries == 0) {
+        return enif_make_badarg(env);
     }
 
-    void *in_batch = NULL;
-    void *out_batch = tok_a;
-    unsigned int collected = 0;
-    ERL_NIF_TERM acc = enif_make_list(env, 0);
-    int final_err = 0;
-
-    while (collected < max_entries) {
-        unsigned int remain = max_entries - collected;
-        __u32 count = (remain < batch_size) ? remain : batch_size;
-        int err = bpf_map_lookup_batch(dup_fd, in_batch, out_batch, keys, vals, &count, NULL);
-        if (err == 0 || err == -ENOENT) {
-            for (__u32 i = 0; i < count; i++) {
-                ERL_NIF_TERM kterm = make_binary_from_bytes(env, keys + (size_t)i * ksz, ksz);
-                ERL_NIF_TERM vterm = make_binary_from_bytes(env, vals + (size_t)i * eff_vsz, eff_vsz);
-                acc = enif_make_list_cell(env, enif_make_tuple2(env, kterm, vterm), acc);
-            }
-            collected += count;
-            if (err == -ENOENT || count == 0) {
-                break;
-            }
-            in_batch = out_batch;
-            out_batch = (out_batch == tok_a) ? tok_b : tok_a;
-        } else {
-            final_err = -err;
-            break;
-        }
+    enif_mutex_lock(res->lock);
+    if (res->fd < 0) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_closed);
+    }
+    uint32_t ksz = res->key_size;
+    uint32_t vsz = res->value_size;
+    uint32_t mtype = res->map_type;
+    if (ksz == 0 || vsz == 0) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_bad_size);
+    }
+    size_t eff_vsz = effective_map_value_size(mtype, vsz);
+    int dup_fd = fcntl(res->fd, F_DUPFD_CLOEXEC, 0);
+    int dup_err = errno;
+    enif_mutex_unlock(res->lock);
+    if (dup_fd < 0) {
+        return make_errno_error(env, dup_err);
     }
 
-    free(tok_a);
-    free(tok_b);
-    free(keys);
-    free(vals);
-    close(dup_fd);
-
-    if (final_err != 0) {
-        return make_errno_error(env, final_err);
-    }
-    ERL_NIF_TERM ordered;
-    enif_make_reverse_list(env, acc, &ordered);
-    return enif_make_tuple2(env, am_ok, ordered);
+    return map_lookup_batch_dup_fd(env, dup_fd, ksz, eff_vsz, batch_size, max_entries);
 }
 
 /* ==================== Zero-Polling RingBuf via enif_select ==================== */
@@ -2543,17 +3021,252 @@ static ERL_NIF_TERM query_link_info_fd(ErlNifEnv *env, int link_fd) {
     return enif_make_tuple2(env, am_ok, out);
 }
 
+static ERL_NIF_TERM query_prog_dump_fd(ErlNifEnv *env, int prog_fd) {
+    struct bpf_prog_info info;
+    memset(&info, 0, sizeof(info));
+    __u32 info_len = sizeof(info);
+
+    int err = bpf_prog_get_info_by_fd(prog_fd, &info, &info_len);
+    if (err != 0) {
+        return make_errno_error(env, -err);
+    }
+
+    uint32_t xlated_len = info.xlated_prog_len;
+    uint32_t jited_len = info.jited_prog_len;
+    if (xlated_len > MAX_PROG_DUMP_BYTES || jited_len > MAX_PROG_DUMP_BYTES) {
+        return make_errno_error(env, E2BIG);
+    }
+
+    unsigned char *xlated_buf = NULL;
+    unsigned char *jited_buf = NULL;
+    uint32_t actual_xlated = 0;
+    uint32_t actual_jited = 0;
+
+    if (xlated_len > 0) {
+        xlated_buf = (unsigned char *)calloc(1, xlated_len);
+        if (xlated_buf == NULL) {
+            return make_errno_error(env, ENOMEM);
+        }
+    }
+    if (jited_len > 0) {
+        jited_buf = (unsigned char *)calloc(1, jited_len);
+        if (jited_buf == NULL) {
+            free(xlated_buf);
+            return make_errno_error(env, ENOMEM);
+        }
+    }
+
+    if (xlated_len > 0 || jited_len > 0) {
+        memset(&info, 0, sizeof(info));
+        if (xlated_buf != NULL) {
+            info.xlated_prog_len = xlated_len;
+            info.xlated_prog_insns = (uintptr_t)xlated_buf;
+        }
+        if (jited_buf != NULL) {
+            info.jited_prog_len = jited_len;
+            info.jited_prog_insns = (uintptr_t)jited_buf;
+        }
+        info_len = sizeof(info);
+        err = bpf_prog_get_info_by_fd(prog_fd, &info, &info_len);
+        if (err != 0) {
+            free(xlated_buf);
+            free(jited_buf);
+            return make_errno_error(env, -err);
+        }
+        actual_xlated = (info.xlated_prog_len < xlated_len) ? info.xlated_prog_len : xlated_len;
+        actual_jited = (info.jited_prog_len < jited_len) ? info.jited_prog_len : jited_len;
+    }
+
+    ERL_NIF_TERM xlated_term = make_binary_from_bytes(env, xlated_buf, actual_xlated);
+    ERL_NIF_TERM jited_term = make_binary_from_bytes(env, jited_buf, actual_jited);
+    free(xlated_buf);
+    free(jited_buf);
+
+    ERL_NIF_TERM out = enif_make_new_map(env);
+    enif_make_map_put(env, out, am_xlated, xlated_term, &out);
+    enif_make_map_put(env, out, am_jited, jited_term, &out);
+    return enif_make_tuple2(env, am_ok, out);
+}
+
+static ERL_NIF_TERM nif_prog_dump(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ObjectRes *res = NULL;
+    char prog_name[128];
+    if (argc != 2 ||
+        !enif_get_resource(env, argv[0], object_res_type, (void **)&res) ||
+        !inspect_cstr_binary(env, argv[1], prog_name, sizeof(prog_name))) {
+        return enif_make_badarg(env);
+    }
+
+    enif_mutex_lock(res->lock);
+    if (res->closed || res->obj == NULL) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_closed);
+    }
+    if (!res->loaded) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_not_loaded);
+    }
+    struct bpf_program *prog = bpf_object__find_program_by_name(res->obj, prog_name);
+    if (prog == NULL) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_not_found);
+    }
+    int fd = bpf_program__fd(prog);
+    if (fd < 0) {
+        enif_mutex_unlock(res->lock);
+        return make_errno_error(env, EBADF);
+    }
+    int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    int dup_err = errno;
+    enif_mutex_unlock(res->lock);
+    if (dup_fd < 0) {
+        return make_errno_error(env, dup_err);
+    }
+
+    ERL_NIF_TERM out = query_prog_dump_fd(env, dup_fd);
+    close(dup_fd);
+    return out;
+}
+
+static ERL_NIF_TERM nif_prog_dump_by_id(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    unsigned int id = 0;
+    if (argc != 1 || !enif_get_uint(env, argv[0], &id)) {
+        return enif_make_badarg(env);
+    }
+    int fd = bpf_prog_get_fd_by_id(id);
+    if (fd < 0) {
+        return make_errno_error(env, -fd);
+    }
+    ERL_NIF_TERM out = query_prog_dump_fd(env, fd);
+    close(fd);
+    return out;
+}
+
+static ERL_NIF_TERM nif_prog_test_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ObjectRes *res = NULL;
+    char prog_name[128];
+    ErlNifBinary data_in;
+    if (argc != 4 ||
+        !enif_get_resource(env, argv[0], object_res_type, (void **)&res) ||
+        !inspect_cstr_binary(env, argv[1], prog_name, sizeof(prog_name)) ||
+        !enif_inspect_binary(env, argv[2], &data_in) ||
+        !enif_is_map(env, argv[3])) {
+        return enif_make_badarg(env);
+    }
+
+    if (data_in.size > MAX_TEST_RUN_DATA_SIZE) {
+        return make_error(env, am_bad_size);
+    }
+
+    unsigned int repeat = 1;
+    size_t req_out_sz = 0;
+    bool has_cpu = false;
+    unsigned int cpu_id = 0;
+
+    ERL_NIF_TERM val;
+    if (enif_get_map_value(env, argv[3], am_repeat, &val)) {
+        if (!enif_get_uint(env, val, &repeat) || repeat == 0 || repeat > (unsigned int)INT_MAX) {
+            return enif_make_badarg(env);
+        }
+    }
+    if (enif_get_map_value(env, argv[3], am_data_out_size, &val)) {
+        unsigned long sz = 0;
+        if (!enif_get_ulong(env, val, &sz)) {
+            return enif_make_badarg(env);
+        }
+        req_out_sz = (sz > MAX_TEST_RUN_DATA_SIZE) ? MAX_TEST_RUN_DATA_SIZE : (size_t)sz;
+    }
+    if (enif_get_map_value(env, argv[3], am_cpu, &val)) {
+        if (!enif_is_identical(val, am_nil)) {
+            if (!enif_get_uint(env, val, &cpu_id)) {
+                return enif_make_badarg(env);
+            }
+            has_cpu = true;
+        }
+    }
+
+    size_t min_out = data_in.size + TEST_RUN_OUT_HEADROOM;
+    size_t out_sz = (req_out_sz > min_out) ? req_out_sz : min_out;
+    if (out_sz > MAX_TEST_RUN_DATA_SIZE) {
+        out_sz = MAX_TEST_RUN_DATA_SIZE;
+    }
+
+    enif_mutex_lock(res->lock);
+    if (res->closed || res->obj == NULL) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_closed);
+    }
+    if (!res->loaded) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_not_loaded);
+    }
+    struct bpf_program *prog = bpf_object__find_program_by_name(res->obj, prog_name);
+    if (prog == NULL) {
+        enif_mutex_unlock(res->lock);
+        return make_error(env, am_not_found);
+    }
+    int fd = bpf_program__fd(prog);
+    if (fd < 0) {
+        enif_mutex_unlock(res->lock);
+        return make_errno_error(env, EBADF);
+    }
+    int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    int dup_err = errno;
+    enif_mutex_unlock(res->lock);
+    if (dup_fd < 0) {
+        return make_errno_error(env, dup_err);
+    }
+
+    unsigned char *out_buf = (unsigned char *)calloc(1, out_sz);
+    if (out_buf == NULL) {
+        close(dup_fd);
+        return make_errno_error(env, ENOMEM);
+    }
+
+    LIBBPF_OPTS(bpf_test_run_opts, opts);
+    opts.data_in = (data_in.size > 0) ? data_in.data : NULL;
+    opts.data_size_in = (__u32)data_in.size;
+    opts.data_out = out_buf;
+    opts.data_size_out = (__u32)out_sz;
+    opts.repeat = (int)repeat;
+    if (has_cpu) {
+        opts.flags = BPF_F_TEST_RUN_ON_CPU;
+        opts.cpu = cpu_id;
+    }
+
+    int err = bpf_prog_test_run_opts(dup_fd, &opts);
+    close(dup_fd);
+    if (err != 0) {
+        free(out_buf);
+        return make_errno_error(env, -err);
+    }
+
+    size_t actual_out = (size_t)opts.data_size_out;
+    if (actual_out > out_sz) {
+        actual_out = out_sz;
+    }
+    ERL_NIF_TERM data_out_term = make_binary_from_bytes(env, out_buf, actual_out);
+    free(out_buf);
+
+    ERL_NIF_TERM out = enif_make_new_map(env);
+    enif_make_map_put(env, out, am_retval, enif_make_uint(env, opts.retval), &out);
+    enif_make_map_put(env, out, am_action, xdp_action_to_term(env, opts.retval), &out);
+    enif_make_map_put(env, out, am_duration_ns, enif_make_uint(env, opts.duration), &out);
+    enif_make_map_put(env, out, am_data_out, data_out_term, &out);
+    return enif_make_tuple2(env, am_ok, out);
+}
+
 static ERL_NIF_TERM nif_link_info(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     LinkRes *lres = NULL;
     if (argc != 1 || !enif_get_resource(env, argv[0], link_res_type, (void **)&lres)) {
         return enif_make_badarg(env);
     }
     enif_mutex_lock(lres->lock);
-    if (lres->link == NULL) {
+    if (!link_is_open_locked(lres)) {
         enif_mutex_unlock(lres->lock);
         return make_error(env, am_closed);
     }
-    int fd = bpf_link__fd(lres->link);
+    int fd = link_get_fd_locked(lres);
     if (fd < 0) {
         enif_mutex_unlock(lres->lock);
         return make_errno_error(env, EBADF);
@@ -2703,6 +3416,267 @@ static ERL_NIF_TERM nif_memfd_close(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     return am_ok;
 }
 
+/* ==================== Host Kernel Capability Probing ==================== */
+
+static void parse_kernel_release_c(
+    const char *rel,
+    unsigned int *maj,
+    unsigned int *min,
+    unsigned int *pat
+) {
+    *maj = 0;
+    *min = 0;
+    *pat = 0;
+    if (rel == NULL) {
+        return;
+    }
+    char *end1 = NULL;
+    unsigned long v1 = strtoul(rel, &end1, 10);
+    if (end1 == rel) {
+        return;
+    }
+    *maj = (v1 <= UINT_MAX) ? (unsigned int)v1 : UINT_MAX;
+    if (*end1 != '.') {
+        return;
+    }
+    char *end2 = NULL;
+    unsigned long v2 = strtoul(end1 + 1, &end2, 10);
+    if (end2 == end1 + 1) {
+        return;
+    }
+    *min = (v2 <= UINT_MAX) ? (unsigned int)v2 : UINT_MAX;
+    if (*end2 != '.') {
+        return;
+    }
+    char *end3 = NULL;
+    unsigned long v3 = strtoul(end2 + 1, &end3, 10);
+    if (end3 == end2 + 1) {
+        return;
+    }
+    *pat = (v3 <= UINT_MAX) ? (unsigned int)v3 : UINT_MAX;
+}
+
+static int kernel_ver_at_least(
+    unsigned int maj,
+    unsigned int min,
+    unsigned int req_maj,
+    unsigned int req_min
+) {
+    return (maj > req_maj) || (maj == req_maj && min >= req_min);
+}
+
+static int read_bpf_jit_enable(void) {
+    FILE *fp = fopen("/proc/sys/net/core/bpf_jit_enable", "r");
+    if (fp == NULL) {
+        return 0;
+    }
+    char buf[32];
+    int enabled = 0;
+    if (fgets(buf, sizeof(buf), fp) != NULL) {
+        char *end = NULL;
+        long val = strtol(buf, &end, 10);
+        if (end != buf && val > 0) {
+            enabled = 1;
+        }
+    }
+    fclose(fp);
+    return enabled;
+}
+
+static uint64_t read_proc_cap_eff(void) {
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp == NULL) {
+        return 0;
+    }
+    char line[256];
+    uint64_t cap_eff = 0;
+    int at_line_start = 1;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (at_line_start && strncmp(line, "CapEff:", 7) == 0) {
+            const char *p = line + 7;
+            while (*p == ' ' || *p == '\t') {
+                p++;
+            }
+            char *end = NULL;
+            unsigned long long parsed = strtoull(p, &end, 16);
+            if (end != p) {
+                cap_eff = (uint64_t)parsed;
+            }
+            break;
+        }
+        at_line_start = (strchr(line, '\n') != NULL);
+    }
+    fclose(fp);
+    return cap_eff;
+}
+
+static int probe_map_supported(
+    enum bpf_map_type mtype,
+    unsigned int kmaj,
+    unsigned int kmin,
+    unsigned int req_maj,
+    unsigned int req_min
+) {
+    int rc = libbpf_probe_bpf_map_type(mtype, NULL);
+    if (rc == 1) {
+        return 1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    return kernel_ver_at_least(kmaj, kmin, req_maj, req_min);
+}
+
+static int probe_prog_supported(
+    enum bpf_prog_type ptype,
+    unsigned int kmaj,
+    unsigned int kmin,
+    unsigned int req_maj,
+    unsigned int req_min
+) {
+    int rc = libbpf_probe_bpf_prog_type(ptype, NULL);
+    if (rc == 1) {
+        return 1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    return kernel_ver_at_least(kmaj, kmin, req_maj, req_min);
+}
+
+static ERL_NIF_TERM nif_probe_capabilities(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argv;
+    if (argc != 0) {
+        return enif_make_badarg(env);
+    }
+
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    if (uname(&uts) != 0) {
+        return make_errno_error(env, errno);
+    }
+
+    unsigned int kmaj = 0;
+    unsigned int kmin = 0;
+    unsigned int kpat = 0;
+    parse_kernel_release_c(uts.release, &kmaj, &kmin, &kpat);
+
+    int btf_ok = (access("/sys/kernel/btf/vmlinux", R_OK) == 0);
+    int jit_ok = read_bpf_jit_enable();
+    unsigned int euid = (unsigned int)geteuid();
+    uint64_t cap_eff = read_proc_cap_eff();
+    int has_cap_net_admin = (cap_eff & (1ULL << 12)) != 0;
+    int has_cap_sys_admin = (cap_eff & (1ULL << 21)) != 0;
+    int has_cap_perfmon = (cap_eff & (1ULL << 38)) != 0;
+    int has_cap_bpf = (cap_eff & (1ULL << 39)) != 0;
+
+    ERL_NIF_TERM rlimit_soft = am_nil;
+    ERL_NIF_TERM rlimit_hard = am_nil;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+        rlimit_soft = (rl.rlim_cur == RLIM_INFINITY)
+                          ? am_infinity
+                          : enif_make_uint64(env, (uint64_t)rl.rlim_cur);
+        rlimit_hard = (rl.rlim_max == RLIM_INFINITY)
+                          ? am_infinity
+                          : enif_make_uint64(env, (uint64_t)rl.rlim_max);
+    }
+    ERL_NIF_TERM rlimit_map = enif_make_new_map(env);
+    enif_make_map_put(env, rlimit_map, am_soft, rlimit_soft, &rlimit_map);
+    enif_make_map_put(env, rlimit_map, am_hard, rlimit_hard, &rlimit_map);
+
+    int token_ok = kernel_ver_at_least(kmaj, kmin, 6, 9);
+
+    ERL_NIF_TERM maps_feat = enif_make_new_map(env);
+    enif_make_map_put(
+        env, maps_feat, am_array,
+        probe_map_supported(BPF_MAP_TYPE_ARRAY, kmaj, kmin, 3, 19) ? am_true : am_false,
+        &maps_feat);
+    enif_make_map_put(
+        env, maps_feat, am_hash,
+        probe_map_supported(BPF_MAP_TYPE_HASH, kmaj, kmin, 3, 19) ? am_true : am_false,
+        &maps_feat);
+    enif_make_map_put(
+        env, maps_feat, am_lru_hash,
+        probe_map_supported(BPF_MAP_TYPE_LRU_HASH, kmaj, kmin, 4, 10) ? am_true : am_false,
+        &maps_feat);
+    enif_make_map_put(
+        env, maps_feat, am_percpu_array,
+        probe_map_supported(BPF_MAP_TYPE_PERCPU_ARRAY, kmaj, kmin, 4, 6) ? am_true : am_false,
+        &maps_feat);
+    enif_make_map_put(
+        env, maps_feat, am_percpu_hash,
+        probe_map_supported(BPF_MAP_TYPE_PERCPU_HASH, kmaj, kmin, 4, 6) ? am_true : am_false,
+        &maps_feat);
+    enif_make_map_put(
+        env, maps_feat, am_lpm_trie,
+        probe_map_supported(BPF_MAP_TYPE_LPM_TRIE, kmaj, kmin, 4, 11) ? am_true : am_false,
+        &maps_feat);
+    enif_make_map_put(
+        env, maps_feat, am_ringbuf,
+        probe_map_supported(BPF_MAP_TYPE_RINGBUF, kmaj, kmin, 5, 8) ? am_true : am_false,
+        &maps_feat);
+
+    ERL_NIF_TERM progs_feat = enif_make_new_map(env);
+    enif_make_map_put(
+        env, progs_feat, am_xdp,
+        probe_prog_supported(BPF_PROG_TYPE_XDP, kmaj, kmin, 4, 8) ? am_true : am_false,
+        &progs_feat);
+    enif_make_map_put(
+        env, progs_feat, am_sched_cls,
+        probe_prog_supported(BPF_PROG_TYPE_SCHED_CLS, kmaj, kmin, 4, 1) ? am_true : am_false,
+        &progs_feat);
+    enif_make_map_put(
+        env, progs_feat, am_tracepoint,
+        probe_prog_supported(BPF_PROG_TYPE_TRACEPOINT, kmaj, kmin, 4, 7) ? am_true : am_false,
+        &progs_feat);
+
+    ERL_NIF_TERM links_feat = enif_make_new_map(env);
+    enif_make_map_put(
+        env, links_feat, am_xdp_link,
+        kernel_ver_at_least(kmaj, kmin, 5, 9) ? am_true : am_false, &links_feat);
+    enif_make_map_put(
+        env, links_feat, am_tcx,
+        kernel_ver_at_least(kmaj, kmin, 6, 6) ? am_true : am_false, &links_feat);
+    enif_make_map_put(
+        env, links_feat, am_link_update,
+        kernel_ver_at_least(kmaj, kmin, 5, 7) ? am_true : am_false, &links_feat);
+    enif_make_map_put(
+        env, links_feat, am_lookup_batch,
+        kernel_ver_at_least(kmaj, kmin, 5, 6) ? am_true : am_false, &links_feat);
+    enif_make_map_put(
+        env, links_feat, am_enable_stats,
+        kernel_ver_at_least(kmaj, kmin, 5, 8) ? am_true : am_false, &links_feat);
+
+    ERL_NIF_TERM kver_tuple = enif_make_tuple3(
+        env,
+        enif_make_uint(env, kmaj),
+        enif_make_uint(env, kmin),
+        enif_make_uint(env, kpat)
+    );
+
+    ERL_NIF_TERM out = enif_make_new_map(env);
+    enif_make_map_put(env, out, am_platform, am_linux, &out);
+    enif_make_map_put(env, out, am_supported, am_true, &out);
+    enif_make_map_put(env, out, am_kernel_release, make_binary_from_cstr(env, uts.release), &out);
+    enif_make_map_put(env, out, am_kernel_version, kver_tuple, &out);
+    enif_make_map_put(env, out, am_btf_available, btf_ok ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_jit_enabled, jit_ok ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_euid, enif_make_uint(env, euid), &out);
+    enif_make_map_put(env, out, am_cap_eff, enif_make_uint64(env, cap_eff), &out);
+    enif_make_map_put(env, out, am_cap_bpf, has_cap_bpf ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_cap_net_admin, has_cap_net_admin ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_cap_perfmon, has_cap_perfmon ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_cap_sys_admin, has_cap_sys_admin ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_rlimit_memlock, rlimit_map, &out);
+    enif_make_map_put(env, out, am_bpf_token_supported, token_ok ? am_true : am_false, &out);
+    enif_make_map_put(env, out, am_maps, maps_feat, &out);
+    enif_make_map_put(env, out, am_progs, progs_feat, &out);
+    enif_make_map_put(env, out, am_links, links_feat, &out);
+
+    return enif_make_tuple2(env, am_ok, out);
+}
+
 /* ==================== NIF Load & Export Table ==================== */
 
 static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
@@ -2722,6 +3696,14 @@ static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     am_bad_size = enif_make_atom(env, "bad_size");
     am_ingress = enif_make_atom(env, "ingress");
     am_egress = enif_make_atom(env, "egress");
+    am_default = enif_make_atom(env, "default");
+    am_native = enif_make_atom(env, "native");
+    am_generic = enif_make_atom(env, "generic");
+    am_hw = enif_make_atom(env, "hw");
+    am_first = enif_make_atom(env, "first");
+    am_last = enif_make_atom(env, "last");
+    am_before = enif_make_atom(env, "before");
+    am_after = enif_make_atom(env, "after");
 
     am_object = enif_make_atom(env, "object");
     am_programs = enif_make_atom(env, "programs");
@@ -2751,6 +3733,57 @@ static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     am_key_size = enif_make_atom(env, "key_size");
     am_value_size = enif_make_atom(env, "value_size");
     am_max_entries = enif_make_atom(env, "max_entries");
+
+    am_platform = enif_make_atom(env, "platform");
+    am_linux = enif_make_atom(env, "linux");
+    am_supported = enif_make_atom(env, "supported");
+    am_kernel_release = enif_make_atom(env, "kernel_release");
+    am_kernel_version = enif_make_atom(env, "kernel_version");
+    am_btf_available = enif_make_atom(env, "btf_available");
+    am_jit_enabled = enif_make_atom(env, "jit_enabled");
+    am_euid = enif_make_atom(env, "euid");
+    am_cap_eff = enif_make_atom(env, "cap_eff");
+    am_cap_bpf = enif_make_atom(env, "cap_bpf");
+    am_cap_net_admin = enif_make_atom(env, "cap_net_admin");
+    am_cap_perfmon = enif_make_atom(env, "cap_perfmon");
+    am_cap_sys_admin = enif_make_atom(env, "cap_sys_admin");
+    am_rlimit_memlock = enif_make_atom(env, "rlimit_memlock");
+    am_soft = enif_make_atom(env, "soft");
+    am_hard = enif_make_atom(env, "hard");
+    am_infinity = enif_make_atom(env, "infinity");
+    am_bpf_token_supported = enif_make_atom(env, "bpf_token_supported");
+    am_progs = enif_make_atom(env, "progs");
+    am_links = enif_make_atom(env, "links");
+    am_array = enif_make_atom(env, "array");
+    am_hash = enif_make_atom(env, "hash");
+    am_lru_hash = enif_make_atom(env, "lru_hash");
+    am_percpu_array = enif_make_atom(env, "percpu_array");
+    am_percpu_hash = enif_make_atom(env, "percpu_hash");
+    am_lpm_trie = enif_make_atom(env, "lpm_trie");
+    am_ringbuf = enif_make_atom(env, "ringbuf");
+    am_xdp = enif_make_atom(env, "xdp");
+    am_sched_cls = enif_make_atom(env, "sched_cls");
+    am_tracepoint = enif_make_atom(env, "tracepoint");
+    am_xdp_link = enif_make_atom(env, "xdp_link");
+    am_tcx = enif_make_atom(env, "tcx");
+    am_link_update = enif_make_atom(env, "link_update");
+    am_lookup_batch = enif_make_atom(env, "lookup_batch");
+    am_enable_stats = enif_make_atom(env, "enable_stats");
+    am_repeat = enif_make_atom(env, "repeat");
+    am_data_out_size = enif_make_atom(env, "data_out_size");
+    am_cpu = enif_make_atom(env, "cpu");
+    am_retval = enif_make_atom(env, "retval");
+    am_action = enif_make_atom(env, "action");
+    am_duration_ns = enif_make_atom(env, "duration_ns");
+    am_data_out = enif_make_atom(env, "data_out");
+    am_aborted = enif_make_atom(env, "aborted");
+    am_drop = enif_make_atom(env, "drop");
+    am_pass = enif_make_atom(env, "pass");
+    am_tx = enif_make_atom(env, "tx");
+    am_redirect = enif_make_atom(env, "redirect");
+    am_raw = enif_make_atom(env, "raw");
+    am_xlated = enif_make_atom(env, "xlated");
+    am_jited = enif_make_atom(env, "jited");
 
     object_res_type = enif_open_resource_type(
         env, NULL, "refract_object", object_dtor, ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, NULL);
@@ -2782,12 +3815,15 @@ static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
 }
 
 static ErlNifFunc nif_funcs[] = {
+    {"probe_capabilities", 0, nif_probe_capabilities, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"object_open_mem", 2, nif_object_open_mem, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"object_close", 1, nif_object_close, 0},
     {"map_reuse_fd", 3, nif_map_reuse_fd, 0},
     {"object_load", 1, nif_object_load, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"attach_xdp", 3, nif_attach_xdp, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"attach_xdp_opts", 4, nif_attach_xdp_opts, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"attach_tcx", 4, nif_attach_tcx, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"attach_tcx_opts", 6, nif_attach_tcx_opts, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"attach_tracepoint", 4, nif_attach_tracepoint, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"link_update_program", 3, nif_link_update_program, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"link_destroy", 1, nif_link_destroy, ERL_NIF_DIRTY_JOB_IO_BOUND},
@@ -2817,6 +3853,7 @@ static ErlNifFunc nif_funcs[] = {
     {"pinned_map_lookup_percpu_sum_u64", 2, nif_pinned_map_lookup_percpu_sum_u64, 0},
     {"pinned_map_update_percpu", 4, nif_pinned_map_update_percpu, 0},
     {"map_lookup_batch", 4, nif_map_lookup_batch, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"pinned_map_lookup_batch", 3, nif_pinned_map_lookup_batch, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"ringbuf_open", 2, nif_ringbuf_open, 0},
     {"ringbuf_open_pinned", 1, nif_ringbuf_open_pinned, 0},
     {"ringbuf_map_fd", 1, nif_ringbuf_map_fd, 0},
@@ -2828,6 +3865,9 @@ static ErlNifFunc nif_funcs[] = {
     {"disable_runtime_stats", 1, nif_disable_runtime_stats, 0},
     {"prog_info", 2, nif_prog_info, 0},
     {"prog_info_by_id", 1, nif_prog_info_by_id, 0},
+    {"prog_dump", 2, nif_prog_dump, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"prog_dump_by_id", 1, nif_prog_dump_by_id, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"prog_test_run", 4, nif_prog_test_run, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"link_info", 1, nif_link_info, 0},
     {"link_info_by_id", 1, nif_link_info_by_id, 0},
     {"list_prog_ids", 0, nif_list_prog_ids, 0},

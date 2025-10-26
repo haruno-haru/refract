@@ -4,9 +4,16 @@ defmodule Refract.Map do
   via `open_pinned/1`, including native per-CPU map lookups and updates.
   """
 
+  import Bitwise
+
   alias Refract.Native
 
   @type update_flag :: non_neg_integer() | :any | :noexist | :exist
+  @type ipv4_tuple :: {0..255, 0..255, 0..255, 0..255}
+  @type cidr_input :: binary() | {ipv4_tuple(), 0..32} | {binary(), 0..32}
+
+  @default_dump_batch_size 256
+  @max_dump_batch_size 65_536
 
   @doc """
   Returns `{:ok, count}` with the number of possible CPUs reported by
@@ -227,11 +234,344 @@ defmodule Refract.Map do
   end
 
   @doc """
-  Returns kernel metadata (`id`, `type_id`, `key_size`, `value_size`,
+  Returns kernel metadata (`id`, `type`, `type_id`, `key_size`, `value_size`,
   `max_entries`, `name`) for a loaded map.
   """
   def info(object, map_name) when is_binary(map_name) do
     Native.map_info(object, map_name)
+  end
+
+  @doc """
+  Encodes an IPv4 CIDR string (e.g. `"10.0.0.0/8"`) or `{ip, prefix_len}` tuple
+  into a Linux `BPF_MAP_TYPE_LPM_TRIE` 8-byte key binary
+  (`<<prefix_len::32-little, a, b, c, d>>`), masking host bits cleanly.
+
+  Raises `ArgumentError` on malformed CIDRs or out-of-range prefix lengths.
+  """
+  @spec lpm_ipv4_key(cidr_input()) :: <<_::64>>
+  def lpm_ipv4_key(cidr) when is_binary(cidr) do
+    case parse_cidr(cidr) do
+      {:ok, {{a, b, c, d}, prefix_len}} ->
+        <<prefix_len::little-unsigned-32, a::8, b::8, c::8, d::8>>
+
+      {:error, :invalid_cidr} ->
+        raise ArgumentError, "invalid IPv4 CIDR: #{inspect(cidr)}"
+    end
+  end
+
+  def lpm_ipv4_key({ip, prefix_len}) do
+    lpm_ipv4_key(ip, prefix_len)
+  end
+
+  def lpm_ipv4_key(other) do
+    raise ArgumentError, "invalid IPv4 CIDR: #{inspect(other)}"
+  end
+
+  @doc """
+  Encodes an IPv4 tuple (e.g. `{10, 0, 0, 0}`) or dotted-quad IPv4 string and a
+  `prefix_len` (`0..32`) into a Linux `BPF_MAP_TYPE_LPM_TRIE` key binary,
+  masking host bits cleanly.
+
+  Raises `ArgumentError` on invalid addresses or prefix lengths outside `0..32`.
+  """
+  @spec lpm_ipv4_key(ipv4_tuple() | binary(), 0..32) :: <<_::64>>
+  def lpm_ipv4_key(ip, prefix_len) do
+    case encode_lpm_ipv4_tuple_or_str(ip, prefix_len) do
+      {:ok, key_bin} ->
+        key_bin
+
+      {:error, :invalid_cidr} ->
+        raise ArgumentError, "invalid IPv4 LPM key: #{inspect({ip, prefix_len})}"
+    end
+  end
+
+  @doc """
+  Strictly parses an IPv4 CIDR string into `{:ok, {{a, b, c, d}, prefix_len}}`
+  with host bits masked to zero, or returns `{:error, :invalid_cidr}`.
+  """
+  @spec parse_cidr(term()) :: {:ok, {ipv4_tuple(), 0..32}} | {:error, :invalid_cidr}
+  def parse_cidr(cidr) when is_binary(cidr) do
+    with [ip_str, prefix_str] <- String.split(cidr, "/"),
+         {:ok, ip} <- parse_ipv4_strict(ip_str),
+         {:ok, prefix_len} <- parse_prefix_len(prefix_str) do
+      {:ok, {mask_ipv4(ip, prefix_len), prefix_len}}
+    else
+      _ -> {:error, :invalid_cidr}
+    end
+  end
+
+  def parse_cidr(_), do: {:error, :invalid_cidr}
+
+  @doc """
+  Decodes an 8-byte Linux `BPF_MAP_TYPE_LPM_TRIE` IPv4 key binary into
+  `{:ok, {{a, b, c, d}, prefix_len}}`.
+  """
+  @spec decode_lpm_ipv4_key(term()) :: {:ok, {ipv4_tuple(), 0..32}} | {:error, :invalid_lpm_ipv4_key}
+  def decode_lpm_ipv4_key(<<prefix_len::little-unsigned-32, a::8, b::8, c::8, d::8>>)
+      when prefix_len <= 32 do
+    {:ok, {{a, b, c, d}, prefix_len}}
+  end
+
+  def decode_lpm_ipv4_key(_), do: {:error, :invalid_lpm_ipv4_key}
+
+  @doc """
+  Formats an 8-byte Linux `BPF_MAP_TYPE_LPM_TRIE` IPv4 key binary into a CIDR
+  string such as `"10.0.0.0/8"`.
+  """
+  @spec format_lpm_ipv4_key(term()) :: {:ok, binary()} | {:error, :invalid_lpm_ipv4_key}
+  def format_lpm_ipv4_key(key_bin) do
+    with {:ok, {{a, b, c, d}, prefix_len}} <- decode_lpm_ipv4_key(key_bin) do
+      {:ok, "#{a}.#{b}.#{c}.#{d}/#{prefix_len}"}
+    end
+  end
+
+  @doc """
+  Inserts or updates a CIDR entry in an IPv4 `BPF_MAP_TYPE_LPM_TRIE` map.
+  """
+  def put_cidr(object, map_name, cidr, val_bin, flags \\ :any)
+      when is_binary(map_name) and is_binary(val_bin) do
+    with {:ok, key_bin} <- encode_cidr_strict(cidr) do
+      update(object, map_name, key_bin, val_bin, flags)
+    end
+  end
+
+  @doc """
+  Looks up a CIDR or bare IPv4 address (interpreted as `/32`) in an IPv4
+  `BPF_MAP_TYPE_LPM_TRIE` map.
+  """
+  def lookup_cidr(object, map_name, cidr_or_ip) when is_binary(map_name) do
+    with {:ok, key_bin} <- encode_cidr_or_ipv4(cidr_or_ip) do
+      lookup(object, map_name, key_bin)
+    end
+  end
+
+  @doc """
+  Deletes a CIDR prefix from an IPv4 `BPF_MAP_TYPE_LPM_TRIE` map.
+  """
+  def delete_cidr(object, map_name, cidr) when is_binary(map_name) do
+    with {:ok, key_bin} <- encode_cidr_strict(cidr) do
+      delete(object, map_name, key_bin)
+    end
+  end
+
+  @doc """
+  Dumps entries from a pinned map handle via `bpf_map_lookup_batch`.
+  """
+  def dump(pinned_map), do: dump(pinned_map, [])
+
+  @doc """
+  Dumps entries from a loaded map (`dump(object, map_name)`) or from a pinned
+  map handle with options (`dump(pinned_map, opts)`).
+  """
+  def dump(object, map_name) when is_binary(map_name) do
+    dump(object, map_name, [])
+  end
+
+  def dump(pinned_map, opts) when is_list(opts) do
+    batch_size = validate_batch_size!(Keyword.get(opts, :batch_size, @default_dump_batch_size))
+
+    case Keyword.fetch(opts, :max_entries) do
+      {:ok, max_entries} ->
+        limit = validate_max_entries!(max_entries)
+
+        if limit == 0 do
+          {:ok, []}
+        else
+          Native.pinned_map_lookup_batch(pinned_map, batch_size, limit)
+        end
+
+      :error ->
+        with {:ok, %{max_entries: max_entries}} <- info(pinned_map) do
+          if max_entries == 0 do
+            {:ok, []}
+          else
+            Native.pinned_map_lookup_batch(pinned_map, batch_size, max_entries)
+          end
+        end
+    end
+  end
+
+  @doc """
+  Dumps all `{key, value}` entries from a loaded map by paginating through
+  `lookup_batch`, respecting `max_entries` from `info/2` unless overridden via
+  `opts`.
+
+  Options:
+    * `:batch_size` - entries per kernel batch syscall (default `256`, `1..65_536`)
+    * `:max_entries` - explicit entry cap (defaults to `info/2` `max_entries`)
+  """
+  def dump(object, map_name, opts) when is_binary(map_name) and is_list(opts) do
+    batch_size = validate_batch_size!(Keyword.get(opts, :batch_size, @default_dump_batch_size))
+
+    case Keyword.fetch(opts, :max_entries) do
+      {:ok, max_entries} ->
+        limit = validate_max_entries!(max_entries)
+
+        if limit == 0 do
+          {:ok, []}
+        else
+          lookup_batch(object, map_name, batch_size, limit)
+        end
+
+      :error ->
+        with {:ok, %{max_entries: max_entries}} <- info(object, map_name) do
+          if max_entries == 0 do
+            {:ok, []}
+          else
+            lookup_batch(object, map_name, batch_size, max_entries)
+          end
+        end
+    end
+  end
+
+  @doc """
+  Counts the currently populated entries in a pinned map handle.
+  """
+  def count_entries(pinned_map) do
+    with {:ok, entries} <- dump(pinned_map) do
+      {:ok, length(entries)}
+    end
+  end
+
+  @doc """
+  Counts the currently populated entries in a loaded map via `dump/2`.
+  """
+  def count_entries(object, map_name) when is_binary(map_name) do
+    with {:ok, entries} <- dump(object, map_name) do
+      {:ok, length(entries)}
+    end
+  end
+
+  @doc """
+  Computes `{:ok, %{entries: count, max_entries: max, fill_ratio: float}}` for
+  a pinned map handle.
+  """
+  def fill_ratio(pinned_map) do
+    with {:ok, %{max_entries: max_entries}} <- info(pinned_map),
+         {:ok, entries} <- dump(pinned_map, max_entries: max_entries) do
+      {:ok, compute_fill_ratio(length(entries), max_entries)}
+    end
+  end
+
+  @doc """
+  Computes `{:ok, %{entries: count, max_entries: max, fill_ratio: float}}` for
+  a loaded map by combining `info/2` (`max_entries`) with `dump/3`.
+  """
+  def fill_ratio(object, map_name) when is_binary(map_name) do
+    with {:ok, %{max_entries: max_entries}} <- info(object, map_name),
+         {:ok, entries} <- dump(object, map_name, max_entries: max_entries) do
+      {:ok, compute_fill_ratio(length(entries), max_entries)}
+    end
+  end
+
+  @doc """
+  Computes a fill-ratio summary map from an entry count and `max_entries`.
+  """
+  @spec compute_fill_ratio(non_neg_integer(), non_neg_integer()) :: %{
+          entries: non_neg_integer(),
+          max_entries: non_neg_integer(),
+          fill_ratio: float()
+        }
+  def compute_fill_ratio(entries, max_entries)
+      when is_integer(entries) and entries >= 0 and is_integer(max_entries) and max_entries >= 0 do
+    ratio = if max_entries == 0, do: 0.0, else: entries / max_entries
+    %{entries: entries, max_entries: max_entries, fill_ratio: ratio}
+  end
+
+  defp encode_cidr_strict(cidr) when is_binary(cidr) do
+    with {:ok, {{a, b, c, d}, prefix_len}} <- parse_cidr(cidr) do
+      {:ok, <<prefix_len::little-unsigned-32, a::8, b::8, c::8, d::8>>}
+    end
+  end
+
+  defp encode_cidr_strict({ip, prefix_len}) do
+    encode_lpm_ipv4_tuple_or_str(ip, prefix_len)
+  end
+
+  defp encode_cidr_strict(_), do: {:error, :invalid_cidr}
+
+  defp encode_cidr_or_ipv4({a, b, c, d}) when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 do
+    {:ok, <<32::little-unsigned-32, a::8, b::8, c::8, d::8>>}
+  end
+
+  defp encode_cidr_or_ipv4(cidr_or_ip) when is_binary(cidr_or_ip) do
+    if String.contains?(cidr_or_ip, "/") do
+      encode_cidr_strict(cidr_or_ip)
+    else
+      with {:ok, {a, b, c, d}} <- parse_ipv4_strict(cidr_or_ip) do
+        {:ok, <<32::little-unsigned-32, a::8, b::8, c::8, d::8>>}
+      end
+    end
+  end
+
+  defp encode_cidr_or_ipv4({ip, prefix_len}) do
+    encode_lpm_ipv4_tuple_or_str(ip, prefix_len)
+  end
+
+  defp encode_cidr_or_ipv4(_), do: {:error, :invalid_cidr}
+
+  defp encode_lpm_ipv4_tuple_or_str({a, b, c, d}, prefix_len)
+       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 and
+              is_integer(prefix_len) and prefix_len in 0..32 do
+    {ma, mb, mc, md} = mask_ipv4({a, b, c, d}, prefix_len)
+    {:ok, <<prefix_len::little-unsigned-32, ma::8, mb::8, mc::8, md::8>>}
+  end
+
+  defp encode_lpm_ipv4_tuple_or_str(ip_str, prefix_len)
+       when is_binary(ip_str) and is_integer(prefix_len) and prefix_len in 0..32 do
+    with {:ok, ip} <- parse_ipv4_strict(ip_str) do
+      {ma, mb, mc, md} = mask_ipv4(ip, prefix_len)
+      {:ok, <<prefix_len::little-unsigned-32, ma::8, mb::8, mc::8, md::8>>}
+    end
+  end
+
+  defp encode_lpm_ipv4_tuple_or_str(_, _), do: {:error, :invalid_cidr}
+
+  defp parse_ipv4_strict(ip_str) when is_binary(ip_str) do
+    if ip_str == "" or String.contains?(ip_str, <<0>>) do
+      {:error, :invalid_cidr}
+    else
+      case :inet.parse_ipv4strict_address(String.to_charlist(ip_str)) do
+        {:ok, {a, b, c, d}} -> {:ok, {a, b, c, d}}
+        {:error, _} -> {:error, :invalid_cidr}
+      end
+    end
+  end
+
+  defp parse_prefix_len(prefix_str) when is_binary(prefix_str) do
+    if Regex.match?(~r/\A(?:0|[1-9]\d?)\z/, prefix_str) do
+      val = String.to_integer(prefix_str)
+      if val in 0..32, do: {:ok, val}, else: {:error, :invalid_cidr}
+    else
+      {:error, :invalid_cidr}
+    end
+  end
+
+  defp mask_ipv4({a, b, c, d}, prefix_len) do
+    ip32 = a <<< 24 ||| b <<< 16 ||| c <<< 8 ||| d
+
+    mask =
+      case prefix_len do
+        0 -> 0
+        32 -> 0xFFFF_FFFF
+        n -> 0xFFFF_FFFF <<< (32 - n) &&& 0xFFFF_FFFF
+      end
+
+    masked = ip32 &&& mask
+    {masked >>> 24 &&& 0xFF, masked >>> 16 &&& 0xFF, masked >>> 8 &&& 0xFF, masked &&& 0xFF}
+  end
+
+  defp validate_batch_size!(n) when is_integer(n) and n > 0 and n <= @max_dump_batch_size, do: n
+
+  defp validate_batch_size!(other) do
+    raise ArgumentError,
+          "invalid :batch_size (expected 1..#{@max_dump_batch_size}): #{inspect(other)}"
+  end
+
+  defp validate_max_entries!(n) when is_integer(n) and n >= 0, do: n
+
+  defp validate_max_entries!(other) do
+    raise ArgumentError, "invalid :max_entries (expected non-negative integer): #{inspect(other)}"
   end
 
   defp normalize_flags(:any), do: 0

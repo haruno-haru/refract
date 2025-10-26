@@ -26,13 +26,22 @@ defmodule Refract.Native do
     end
   end
 
+  def probe_capabilities, do: :erlang.nif_error(:nif_not_loaded)
+
   def object_open_mem(_elf_bin, _opts), do: :erlang.nif_error(:nif_not_loaded)
   def object_close(_obj), do: :erlang.nif_error(:nif_not_loaded)
   def map_reuse_fd(_obj, _map_name, _fd_or_source), do: :erlang.nif_error(:nif_not_loaded)
   def object_load(_obj), do: :erlang.nif_error(:nif_not_loaded)
 
   def attach_xdp(_obj, _prog_name, _ifindex), do: :erlang.nif_error(:nif_not_loaded)
+  def attach_xdp_opts(_obj, _prog_name, _ifindex, _mode_or_flags),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def attach_tcx(_obj, _prog_name, _ifindex, _direction), do: :erlang.nif_error(:nif_not_loaded)
+
+  def attach_tcx_opts(_obj, _prog_name, _ifindex, _direction, _position, _relative),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def attach_tracepoint(_obj, _prog_name, _category, _name), do: :erlang.nif_error(:nif_not_loaded)
 
   def link_update_program(_link, _obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
@@ -66,7 +75,11 @@ defmodule Refract.Native do
   def pinned_map_lookup_percpu_sum_u64(_pmap, _key), do: :erlang.nif_error(:nif_not_loaded)
   def pinned_map_update_percpu(_pmap, _key, _values, _flags), do: :erlang.nif_error(:nif_not_loaded)
 
-  def map_lookup_batch(_obj, _map_name, _batch_size, _max_entries), do: :erlang.nif_error(:nif_not_loaded)
+  def map_lookup_batch(_obj, _map_name, _batch_size, _max_entries),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def pinned_map_lookup_batch(_pmap, _batch_size, _max_entries),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   def ringbuf_open(_obj, _map_name), do: :erlang.nif_error(:nif_not_loaded)
   def ringbuf_open_pinned(_pmap), do: :erlang.nif_error(:nif_not_loaded)
@@ -81,6 +94,9 @@ defmodule Refract.Native do
 
   def prog_info(_obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
   def prog_info_by_id(_id), do: :erlang.nif_error(:nif_not_loaded)
+  def prog_dump(_obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
+  def prog_dump_by_id(_id), do: :erlang.nif_error(:nif_not_loaded)
+  def prog_test_run(_obj, _prog_name, _data_in, _opts), do: :erlang.nif_error(:nif_not_loaded)
   def link_info(_link), do: :erlang.nif_error(:nif_not_loaded)
   def link_info_by_id(_id), do: :erlang.nif_error(:nif_not_loaded)
 
