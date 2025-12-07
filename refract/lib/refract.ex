@@ -1,11 +1,21 @@
 defmodule Refract do
   @moduledoc """
   Refract: zero-clang pure-Elixir eBPF compilation,
-  state-preserving atomic `BPF_LINK_UPDATE` hot-swapping, and zero-polling
-  `enif_select` ring buffer streaming for Elixir/BEAM.
+  compile-time fused `Refract.Plug` pipelines, state-preserving atomic
+  `BPF_LINK_UPDATE` hot-swapping, and zero-polling `enif_select` ring buffer
+  streaming for Elixir/BEAM.
+
+  Use `use Refract` inside an Elixir module to declare shared maps and hook
+  blocks (`xdp`, `tcx`, `trace`) that AOT-compile into a single little-endian
+  `bpfel` ELF64 object embedded directly into `.beam` on both macOS and Linux.
 
   Top-level public facade delegating to:
+    * `Refract.DSL` - unified `use Refract` macro DSL and AOT ELF embedding
+    * `Refract.IR` - typed multi-program IR, static safety checker, and header analysis
+    * `Refract.Plug` - compile-time fused eBPF plug behaviour and built-in `Refract.Plugs.*`
     * `Refract.Compiler.Pure` - zero-`clang` pure-Elixir eBPF ISA v3 + ELF64 + BTF compiler
+    * `Refract.Sim` & `Refract.Packet` - cross-platform macOS/Linux IR simulator and packet builders
+    * `Refract.Disasm` & `Refract.Diagnostics` - eBPF ISA disassembler and source-mapped verifier errors
     * `Refract.Server` - OTP GenServer managing object, link, ringbuf, and hot-swap lifecycle
     * `Refract.Map` - kernel BPF map operations, per-CPU maps, pinning, and FD reuse
     * `Refract.Link` - XDP, TCX, and tracepoint `bpf_link` attachment, pinning, and updates
@@ -18,14 +28,28 @@ defmodule Refract do
   """
 
   alias Refract.Compiler
+  alias Refract.Diagnostics
+  alias Refract.Disasm
+  alias Refract.DSL
+  alias Refract.IR
+  alias Refract.IR.Op
+  alias Refract.IR.Program
   alias Refract.Native
+  alias Refract.Plug, as: BpfPlug
   alias Refract.Server
+  alias Refract.Sim
   alias Refract.Telemetry
 
   @c_compiler_mod Module.concat([__MODULE__, "Compiler", "C"])
   @missing_refract_c_error {:error,
                            {:missing_optional_package, :refract_c,
                             "add {:refract_c, ...} to your deps to compile C eBPF sources"}}
+
+  defmacro __using__(opts \\ []) do
+    quote do
+      use Refract.DSL, unquote(opts)
+    end
+  end
 
   @doc """
   Compiles C eBPF source via the optional `:refract_c` companion package.
@@ -61,6 +85,140 @@ defmodule Refract do
 
   defdelegate compile_pure(spec), to: Compiler.Pure, as: :compile
   defdelegate compile_pure_timed(spec), to: Compiler.Pure, as: :compile_timed
+  defdelegate compile_ir(ir_module, opts \\ []), to: Compiler.Pure
+  defdelegate disasm(input, opts \\ []), to: Disasm
+  defdelegate format_verifier_error(verifier_log, source_map, opts \\ []), to: Diagnostics
+  defdelegate simulate(module_or_ir, hook_name, packet_bin, state \\ %{}), to: Sim, as: :run
+
+  @doc """
+  Dynamically fuses and compiles a runtime list of `Refract.Plug` specifications
+  (`PlugMod` or `{PlugMod, opts}`) into an ELF64 binary, validated IR, and
+  instruction source map in sub-millisecond time with zero `clang`.
+
+  Options:
+    * `:hook` - `:xdp` (default), `{:tcx, :ingress | :egress}`, or
+      `{:tracepoint, "category/name"}`
+    * `:name` - program atom name (default `:pipeline`)
+    * `:prog_name` - ELF function symbol name
+    * `:default` - fallback action (default `:pass`)
+    * `:maps` - explicit list of `%Refract.IR.MapDef{}`
+    * `:license` - ELF license string (default `"GPL"`)
+    * `:debug_trace` - enable per-plug debug RingBuf tracing (default `false`)
+    * `:sample` - debug trace sampling interval (default `1`)
+  """
+  def compile_pipeline(plugs, opts \\ []) when is_list(plugs) and is_list(opts) do
+    hook = Keyword.get(opts, :hook, :xdp)
+    name = Keyword.get(opts, :name, :pipeline)
+    default_action = Keyword.get(opts, :default, :pass)
+    license = Keyword.get(opts, :license, "GPL")
+    declared_maps = Keyword.get(opts, :maps, [])
+
+    {plug_maps, ops} =
+      Enum.reduce(plugs, {[], []}, fn entry, {m_acc, o_acc} ->
+        {plug_mod, plug_opts} =
+          case entry do
+            {mod, o} when is_atom(mod) and is_list(o) -> {mod, o}
+            mod when is_atom(mod) -> {mod, []}
+          end
+
+        {pm, po} = BpfPlug.expand(plug_mod, plug_opts)
+        {m_acc ++ pm, o_acc ++ po}
+      end)
+
+    inferred_maps = infer_referenced_maps(ops)
+    maps = DSL.merge_maps(declared_maps, plug_maps ++ inferred_maps)
+
+    prog = %Program{
+      name: name,
+      c_name: Keyword.get(opts, :prog_name, IR.default_c_name(hook, name)),
+      hook: hook,
+      section: Keyword.get(opts, :section, IR.section_for_hook(hook)),
+      ops: ops,
+      default_action: default_action
+    }
+
+    ir_module = %IR.Module{
+      module: Keyword.get(opts, :module),
+      license: license,
+      maps: maps,
+      programs: [prog]
+    }
+
+    compile_opts =
+      Keyword.take(opts, [
+        :debug_trace,
+        :sample,
+        :ringbuf_kb,
+        :max_stack_bytes,
+        :max_instructions,
+        :max_branches
+      ])
+
+    Compiler.Pure.compile_ir(ir_module, compile_opts)
+  end
+
+  @doc """
+  Returns a structured inspection summary of a `use Refract` module,
+  `%Refract.IR.Module{}`, or compiled result map for `IEx` introspection.
+  """
+  def inspect_ir(mod) when is_atom(mod) do
+    Code.ensure_loaded!(mod)
+
+    if function_exported?(mod, :__refract__, 1) do
+      inspect_ir(mod.__refract__(:ir))
+    else
+      raise ArgumentError, "module #{inspect(mod)} does not use Refract"
+    end
+  end
+
+  def inspect_ir(%{ir: %IR.Module{} = ir}), do: inspect_ir(ir)
+
+  def inspect_ir(%IR.Module{} = ir) do
+    ir = IR.normalize(ir)
+
+    %{
+      module: ir.module,
+      license: ir.license,
+      maps:
+        Enum.map(ir.maps, fn m ->
+          %{
+            id: m.id,
+            name: m.name,
+            kind: m.kind,
+            key_size: m.key_size,
+            value_size: m.value_size,
+            max_entries: m.max_entries,
+            map_flags: m.map_flags,
+            hidden: m.hidden
+          }
+        end),
+      programs:
+        Enum.map(ir.programs, fn p ->
+          %{
+            name: p.name,
+            c_name: p.c_name,
+            hook: p.hook,
+            section: p.section,
+            default_action: p.default_action,
+            headers: IR.analyze_headers(p),
+            stack_bytes: IR.stack_bytes(p, ir),
+            budget: IR.estimate_budget(p, ir),
+            ops:
+              Enum.map(p.ops, fn op ->
+                %{
+                  plug_id: op.plug_id,
+                  plug: op.plug,
+                  op: op.op,
+                  args: op.args,
+                  file: op.file,
+                  line: op.line,
+                  desc: op.desc
+                }
+              end)
+          }
+        end)
+    }
+  end
 
   defdelegate start_link(opts), to: Server
   defdelegate start(opts), to: Server
@@ -73,21 +231,41 @@ defmodule Refract do
   Compiles (if needed), loads, and attaches an eBPF program under a linked
   `Refract.Server`.
 
-  `source` may be a compiled ELF binary, `{:elf, bin}`, `{:pure_spec, spec}`,
-  `{:c, src}` / `{:c_source, src}` (requires optional `:refract_c`), or a
-  keyword option list. `attach_spec` is `:none`, `{:xdp, ifname_or_index}`,
-  `{:tcx, ifname_or_index, :ingress | :egress}`, or
+  `source` may be a `use Refract` module, a compiled ELF binary, `{:elf, bin}`,
+  `{:pure_spec, spec}`, `{:c, src}` / `{:c_source, src}` (requires optional
+  `:refract_c`), or a keyword option list. `attach_spec` is `:none`,
+  `{:xdp, ifname_or_index}`, `{:tcx, ifname_or_index, :ingress | :egress}`, or
   `{:tracepoint, category, name}`.
   """
   def attach(source, attach_spec, opts \\ []) when is_list(opts) do
     source_opts =
       case source do
-        bin when is_binary(bin) -> [elf: bin]
-        {:elf, bin} when is_binary(bin) -> [elf: bin]
-        {:c, src} when is_binary(src) -> [c_source: src]
-        {:c_source, src} when is_binary(src) -> [c_source: src]
-        {:pure_spec, spec} when is_map(spec) -> [pure_spec: spec]
-        kw when is_list(kw) -> kw
+        mod when is_atom(mod) ->
+          Code.ensure_loaded!(mod)
+
+          if function_exported?(mod, :__refract__, 1) do
+            [elf: mod.__refract__(:elf)]
+          else
+            raise ArgumentError, "module #{inspect(mod)} does not use Refract"
+          end
+
+        bin when is_binary(bin) ->
+          [elf: bin]
+
+        {:elf, bin} when is_binary(bin) ->
+          [elf: bin]
+
+        {:c, src} when is_binary(src) ->
+          [c_source: src]
+
+        {:c_source, src} when is_binary(src) ->
+          [c_source: src]
+
+        {:pure_spec, spec} when is_map(spec) ->
+          [pure_spec: spec]
+
+        kw when is_list(kw) ->
+          kw
       end
 
     merged =
@@ -149,6 +327,31 @@ defmodule Refract do
 
   def disable_stats(server) do
     Server.set_stats(server, false)
+  end
+
+  defp infer_referenced_maps(ops) do
+    Enum.flat_map(ops, fn %Op{op: op, args: args} ->
+      cnt =
+        case Map.get(args, :count) do
+          id when is_atom(id) and not is_nil(id) -> [IR.counter_map(id)]
+          _ -> []
+        end
+
+      rb =
+        case Map.get(args, :emit) || (if op == :emit_ringbuf, do: Map.get(args, :stream)) do
+          id when is_atom(id) and not is_nil(id) -> [IR.stream_map(id)]
+          _ -> []
+        end
+
+      bl =
+        if op == :blocklist_lookup and is_atom(args.map) do
+          [IR.blocklist_map(args.map, type: :lpm_ipv4)]
+        else
+          []
+        end
+
+      cnt ++ rb ++ bl
+    end)
   end
 
   defp maybe_compile_c_before_start(opts) do

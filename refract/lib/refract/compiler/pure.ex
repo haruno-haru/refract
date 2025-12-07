@@ -2,18 +2,32 @@ defmodule Refract.Compiler.Pure do
   @moduledoc """
   Zero-clang pure-Elixir eBPF ISA v3 + ELF64 + `.BTF` + `.BTF.ext` compiler.
 
-  Emits standards-compliant little-endian ELF64 (`EM_BPF`) relocatable objects
-  containing:
+  Emits standards-compliant little-endian ELF64 (`EM_BPF`, `ELFDATA2LSB`)
+  relocatable objects containing:
 
-    * Executable program section (for example `xdp`, `tcx/ingress`, `tracepoint/...`)
+    * One or more executable program sections (`xdp`, `tcx/ingress`,
+      `tcx/egress`, `tracepoint/<category>/<name>`)
     * `license` section (without a leading dot, matching libbpf requirements)
-    * Optional `.maps` section and `.rel<prog>` `R_BPF_64_64` relocations
-    * Valid `.BTF` type graph (BTF-defined maps, `DATASEC(".maps")`, `FUNC`) and
-      minimal `.BTF.ext` `func_info` record so the kernel assigns a live `btf_id`
-      with no spurious callee-saved register spills.
+    * Optional `.maps` section and `.rel<sec>` `R_BPF_64_64` relocations
+    * Valid `.BTF` type graph (BTF-defined maps including `LPM_TRIE` with
+      `BPF_F_NO_PREALLOC` and `RINGBUF` without `key`/`value`,
+      `DATASEC(".maps")`, per-program `FUNC` + `FUNC_PROTO`) and `.BTF.ext`
+      `func_info` records so `libbpf 1.5.0` and the Linux kernel load all
+      programs and shared maps cleanly.
+
+  Supports both low-level instruction specifications (`compile/1`,
+  `compile_timed/1`, `xdp_packet_counter/1`, `xdp_percpu_packet_counter/1`,
+  `xdp_return/1`) and high-level fused `%Refract.IR.Module{}` compilation
+  (`compile_ir/1`, `compile_ir/2`, `compile_ir!/1`, `compile_ir!/2`).
   """
 
   import Bitwise
+
+  alias Refract.IR
+  alias Refract.IR.MapDef
+  alias Refract.IR.Op
+  alias Refract.IR.Program
+  alias Refract.Packet
 
   # ELF64 constants
   @et_rel 1
@@ -47,6 +61,30 @@ defmodule Refract.Compiler.Pure do
   @btf_func_global 1
   @btf_var_global_allocated 1
 
+  # Linux UAPI packet context field offsets (<uapi/linux/bpf.h>)
+  @xdp_data_off 0
+  @xdp_data_end_off 4
+  @skb_data_off 76
+  @skb_data_end_off 80
+
+  # Fused parser bitmask flags stored in callee-saved r9
+  @flag_eth_ok 0x01
+  @flag_ipv4_ok 0x02
+  @flag_l4_ok 0x04
+  @flag_ipv4_invalid 0x08
+  @flag_debug_active 0x10
+
+  # Stack slots (negative offsets from r10, all initialized before any read)
+  # [-8 .. -1]: 8B lookup key scratch ([-4..-1] for u32 key, [-8..-1] for LPM key)
+  # [-12 .. -9]: ipv4_src (4B big-endian wire bytes)
+  # [-16 .. -13]: ipv4_dst (4B big-endian wire bytes)
+  # [-18 .. -17]: l4_sport (2B big-endian wire bytes)
+  # [-20 .. -19]: l4_dport (2B big-endian wire bytes)
+  @slot_ipv4_src -12
+  @slot_ipv4_dst -16
+  @slot_l4_sport -18
+  @slot_l4_dport -20
+
   # Map type IDs from <linux/bpf.h>
   @map_types %{
     hash: 1,
@@ -56,6 +94,7 @@ defmodule Refract.Compiler.Pure do
     percpu_hash: 5,
     percpu_array: 6,
     lru_hash: 9,
+    lpm_trie: 11,
     ringbuf: 27
   }
 
@@ -84,14 +123,16 @@ defmodule Refract.Compiler.Pure do
     r10: 10
   }
 
+  # ==================== Low-Level Spec Compilation (Backwards-Compatible) ====================
+
   @doc """
-  Compiles a program specification map into a valid ELF64 eBPF binary.
+  Compiles a low-level program specification map into a valid ELF64 eBPF binary.
 
   Specification keys:
     * `:section` - ELF section name (default `"xdp"`)
     * `:name` - program function name (default `"xdp_prog"`)
     * `:license` - license string (default `"GPL"`)
-    * `:maps` - list of map specs: `%{name: ..., type: :array | :percpu_array | :hash | :percpu_hash | :ringbuf, max_entries: n, key_type: :u32, value_type: :u64}`
+    * `:maps` - list of map specs
     * `:instructions` - list of eBPF instructions and `{:label, atom}` markers
   """
   def compile(spec) when is_map(spec) do
@@ -102,7 +143,8 @@ defmodule Refract.Compiler.Pure do
   end
 
   @doc """
-  Compiles a program specification map and returns `{:ok, elf_bin, elapsed_us}`.
+  Compiles a low-level program specification map and returns
+  `{:ok, elf_bin, elapsed_us}`.
   """
   def compile_timed(spec) when is_map(spec) do
     t0 = System.monotonic_time(:microsecond)
@@ -112,27 +154,816 @@ defmodule Refract.Compiler.Pure do
     maps = Map.get(spec, :maps, [])
     instructions = Map.fetch!(spec, :instructions)
 
-    with {:ok, code_bin, map_relocs} <- assemble(instructions, maps) do
-      elf = build_elf(section, prog_name, license, maps, code_bin, map_relocs)
+    with {:ok, code_bin, map_relocs, _source_map} <- assemble(instructions, maps) do
+      progs = [%{section: section, name: prog_name, code_bin: code_bin, relocs: map_relocs}]
+      elf = build_elf_multi(progs, license, maps)
       elapsed_us = System.monotonic_time(:microsecond) - t0
       {:ok, elf, elapsed_us}
     end
   end
 
+  # ==================== High-Level IR Compilation ====================
+
+  @doc """
+  Compiles a `%Refract.IR.Module{}` (multi-program, multi-map, fused packet
+  parser, static safety checked) into a little-endian `bpfel` ELF64 object.
+
+  Options:
+    * `:debug_trace` - when `true`, injects `"__refract_debug_rb"` and
+      `"__refract_rb_drops___refract_debug_rb"` and emits per-plug trace events
+      (default `false`)
+    * `:sample` - debug trace sampling interval (`>= 1`, default `1`)
+    * `:ringbuf_kb` - debug RingBuf size in KiB (default `256`)
+    * `:max_stack_bytes` - stack limit override (default `512`)
+    * `:max_instructions` - instruction budget override (default `4096`)
+    * `:max_branches` - branch budget override (default `512`)
+
+  Returns `{:ok, %{elf: bin, ir: ir, source_map: map, insn_counts: map, stack_bytes: map, elapsed_us: int}}`.
+  """
+  def compile_ir(%IR.Module{} = ir_module, opts \\ []) when is_list(opts) do
+    t0 = System.monotonic_time(:microsecond)
+    debug_trace = Keyword.get(opts, :debug_trace, Map.get(ir_module.meta, :debug_trace, false))
+
+    prepared_ir =
+      if debug_trace do
+        IR.with_debug_trace(ir_module, opts)
+      else
+        IR.normalize(ir_module)
+      end
+
+    with {:ok, valid_ir} <- IR.validate(prepared_ir, Keyword.put(opts, :debug_trace, debug_trace)) do
+      map_specs = Enum.map(valid_ir.maps, &ir_map_to_spec/1)
+      maps_by_id = Map.new(valid_ir.maps, &{&1.id, &1})
+      maps_by_name = Map.new(valid_ir.maps, &{&1.name, &1})
+      debug_sample = Map.get(valid_ir.meta, :debug_sample, 1)
+
+      lower_ctx = %{
+        ir: valid_ir,
+        maps_by_id: maps_by_id,
+        maps_by_name: maps_by_name,
+        debug_trace: debug_trace,
+        debug_sample: debug_sample
+      }
+
+      compile_programs(valid_ir, map_specs, lower_ctx, t0)
+    end
+  end
+
+  @doc """
+  Like `compile_ir/2`, raising `ArgumentError` on validation or compilation
+  failure.
+  """
+  def compile_ir!(%IR.Module{} = ir_module, opts \\ []) do
+    case compile_ir(ir_module, opts) do
+      {:ok, result} ->
+        result
+
+      {:error, errors} when is_list(errors) ->
+        msg = errors |> Enum.map(&IR.format_error/1) |> Enum.join("\n  - ")
+        raise ArgumentError, "Refract IR compilation failed:\n  - " <> msg
+
+      {:error, reason} ->
+        raise ArgumentError, "Refract IR compilation failed: #{inspect(reason)}"
+    end
+  end
+
+  defp compile_programs(valid_ir, map_specs, lower_ctx, t0) do
+    init_acc = %{
+      compiled: [],
+      source_map: %{},
+      insn_counts: %{},
+      stack_bytes: %{},
+      next_sampler_slot: 0
+    }
+
+    res =
+      Enum.reduce_while(valid_ir.programs, {:ok, init_acc}, fn %Program{} = prog, {:ok, acc} ->
+        {insns, next_sampler_slot} =
+          lower_program(prog, lower_ctx, acc.next_sampler_slot)
+
+        case assemble(insns, map_specs) do
+          {:ok, code_bin, relocs, prog_sm} ->
+            insn_count = div(byte_size(code_bin), 8)
+            sb = IR.stack_bytes(prog, valid_ir, debug_trace: lower_ctx.debug_trace)
+
+            entry = %{
+              section: prog.section,
+              name: prog.c_name,
+              code_bin: code_bin,
+              relocs: relocs
+            }
+
+            updated = %{
+              acc
+              | compiled: [entry | acc.compiled],
+                source_map: Map.put(acc.source_map, prog.c_name, prog_sm),
+                insn_counts: Map.put(acc.insn_counts, prog.name, insn_count),
+                stack_bytes: Map.put(acc.stack_bytes, prog.name, sb),
+                next_sampler_slot: next_sampler_slot
+            }
+
+            {:cont, {:ok, updated}}
+
+          {:error, _} = err ->
+            {:halt, err}
+        end
+      end)
+
+    case res do
+      {:error, _} = err ->
+        err
+
+      {:ok, acc} ->
+        elf = build_elf_multi(Enum.reverse(acc.compiled), valid_ir.license, map_specs)
+        elapsed_us = System.monotonic_time(:microsecond) - t0
+
+        result = %{
+          elf: elf,
+          ir: valid_ir,
+          source_map: acc.source_map,
+          insn_counts: acc.insn_counts,
+          stack_bytes: acc.stack_bytes,
+          elapsed_us: elapsed_us
+        }
+
+        result =
+          if lower_ctx.debug_trace do
+            Map.merge(result, %{
+              debug_stream: IR.debug_ringbuf_name(),
+              debug_drop_counter: IR.debug_drop_counter_name()
+            })
+          else
+            result
+          end
+
+        {:ok, result}
+    end
+  end
+
+  defp ir_map_to_spec(%MapDef{} = m) do
+    %{
+      name: m.name,
+      type: m.kind,
+      max_entries: m.max_entries,
+      key_type: m.key_type,
+      value_type: m.value_type,
+      map_flags: m.map_flags
+    }
+  end
+
+  # ==================== Fused IR -> Verifier-Safe eBPF Lowering ====================
+
+  defp lower_program(%Program{} = prog, ctx, sampler_slot0) do
+    hdrs = IR.analyze_headers(prog, debug_trace: ctx.debug_trace)
+
+    st0 = %{
+      prog: prog,
+      hdrs: hdrs,
+      ctx: ctx,
+      next_lbl: 0,
+      next_sampler_slot: sampler_slot0
+    }
+
+    {prologue_insns, st} = lower_prologue(st0)
+
+    {body_chunks, st} =
+      Enum.reduce(prog.ops, {[], st}, fn %Op{} = op, {chunks, st_acc} ->
+        {op_insns, st_next} = lower_op(op, st_acc)
+        {[op_insns | chunks], st_next}
+      end)
+
+    {epilogue_insns, st} = lower_epilogue(st)
+
+    all_insns =
+      [prologue_insns | Enum.reverse(body_chunks)]
+      |> Kernel.++([epilogue_insns])
+      |> List.flatten()
+
+    {all_insns, st.next_sampler_slot}
+  end
+
+  defp lower_prologue(%{prog: %Program{hook: {:tracepoint, _}}, ctx: ctx} = st) do
+    src_tag = {:src, %{plug: nil, plug_id: 0, op: :prologue, file: nil, line: nil, desc: "tracepoint prologue"}}
+
+    if ctx.debug_trace do
+      {sample_insns, st} = lower_debug_sample_init(st)
+      {[src_tag, {:mov64, :r6, :r1}, {:mov64, :r9, 0} | sample_insns], st}
+    else
+      {[src_tag, {:mov64, :r6, :r1}], st}
+    end
+  end
+
+  defp lower_prologue(%{prog: prog, hdrs: hdrs, ctx: ctx} = st) do
+    src_tag =
+      {:src,
+       %{
+         plug: nil,
+         plug_id: 0,
+         op: :prologue,
+         file: nil,
+         line: nil,
+         desc: "fused packet header parse prologue (#{hdrs.max_level})"
+       }}
+
+    needs_ctx = hdrs.max_level != :none or hdrs.needs_pkt_len or ctx.debug_trace
+
+    if not needs_ctx do
+      {[src_tag], st}
+    else
+      {data_off, data_end_off} = ctx_offsets(prog.hook)
+
+      ctx_load = [
+        src_tag,
+        {:mov64, :r6, :r1},
+        {:ldx_mem, :w, :r7, :r6, data_off},
+        {:ldx_mem, :w, :r8, :r6, data_end_off}
+      ]
+
+      flags_init =
+        if hdrs.max_level != :none or ctx.debug_trace do
+          [{:mov64, :r9, 0}]
+        else
+          []
+        end
+
+      # Always zero-initialize stack header cache before any branch so the
+      # Linux verifier never sees an uninitialized stack slot on non-IPv4/L4 paths.
+      cache_init =
+        if hdrs.needs_header_cache do
+          [
+            {:st_mem, :dw, :r10, -16, 0},
+            {:st_mem, :dw, :r10, -24, 0}
+          ]
+        else
+          []
+        end
+
+      {sample_insns, st} =
+        if ctx.debug_trace do
+          lower_debug_sample_init(st)
+        else
+          {[], st}
+        end
+
+      {parse_insns, st} = lower_fused_parser(st)
+
+      {ctx_load ++ flags_init ++ cache_init ++ sample_insns ++ parse_insns, st}
+    end
+  end
+
+  defp lower_debug_sample_init(%{ctx: %{debug_sample: sample}} = st) when sample <= 1 do
+    {[{:or64, :r9, @flag_debug_active}], st}
+  end
+
+  defp lower_debug_sample_init(%{ctx: %{debug_sample: sample}} = st) do
+    {slot, st} = alloc_sampler_slot(st)
+    {skip_lbl, st} = fresh_label(st, :dbg_sample_skip)
+    {mod_insns, st} = emit_sample_check(slot, sample, skip_lbl, st)
+    {mod_insns ++ [{:or64, :r9, @flag_debug_active}, {:label, skip_lbl}], st}
+  end
+
+  defp lower_fused_parser(%{hdrs: %{max_level: :none}} = st), do: {[], st}
+
+  defp lower_fused_parser(%{hdrs: %{max_level: :eth}} = st) do
+    {done_lbl, st} = fresh_label(st, :parse_done)
+
+    insns = [
+      {:mov64, :r1, :r7},
+      {:add64, :r1, 14},
+      {:jgt64, :r1, :r8, done_lbl},
+      {:or64, :r9, @flag_eth_ok},
+      {:label, done_lbl}
+    ]
+
+    {insns, st}
+  end
+
+  defp lower_fused_parser(%{hdrs: hdrs} = st) when hdrs.max_level in [:ipv4, :l4] do
+    {done_lbl, st} = fresh_label(st, :parse_done)
+    {invalid_lbl, st} = fresh_label(st, :parse_ipv4_invalid)
+
+    eth_and_ipv4_checks = [
+      {:mov64, :r1, :r7},
+      {:add64, :r1, 14},
+      {:jgt64, :r1, :r8, done_lbl},
+      {:or64, :r9, @flag_eth_ok},
+      {:ldx_mem, :h, :r1, :r7, 12},
+      {:jne64, :r1, htons(0x0800), done_lbl},
+      {:mov64, :r1, :r7},
+      {:add64, :r1, 34},
+      {:jgt64, :r1, :r8, invalid_lbl},
+      {:ldx_mem, :b, :r3, :r7, 14},
+      {:and64, :r3, 0x0F},
+      {:jlt64, :r3, 5, invalid_lbl}
+    ]
+
+    cache_ips =
+      if hdrs.needs_header_cache do
+        [
+          {:ldx_mem, :w, :r1, :r7, 26},
+          {:stx_mem, :w, :r10, :r1, @slot_ipv4_src},
+          {:ldx_mem, :w, :r1, :r7, 30},
+          {:stx_mem, :w, :r10, :r1, @slot_ipv4_dst}
+        ]
+      else
+        []
+      end
+
+    proto_and_flag = [
+      {:ldx_mem, :b, :r4, :r7, 23},
+      {:mov64, :r1, :r4},
+      {:lsh64, :r1, 8},
+      {:or64, :r9, :r1},
+      {:or64, :r9, @flag_ipv4_ok}
+    ]
+
+    {l4_insns, st} =
+      if hdrs.max_level == :l4 do
+        {l4_lbl, st} = fresh_label(st, :parse_l4)
+
+        insns = [
+          {:jeq64, :r4, 17, l4_lbl},
+          {:jne64, :r4, 6, done_lbl},
+          {:label, l4_lbl},
+          {:lsh64, :r3, 2},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, 14},
+          {:add64, :r1, :r3},
+          {:mov64, :r2, :r1},
+          {:add64, :r2, 4},
+          {:jgt64, :r2, :r8, done_lbl},
+          {:ldx_mem, :h, :r2, :r1, 0},
+          {:stx_mem, :h, :r10, :r2, @slot_l4_sport},
+          {:ldx_mem, :h, :r2, :r1, 2},
+          {:stx_mem, :h, :r10, :r2, @slot_l4_dport},
+          {:or64, :r9, @flag_l4_ok}
+        ]
+
+        {insns, st}
+      else
+        {[], st}
+      end
+
+    tail = [
+      {:ja, done_lbl},
+      {:label, invalid_lbl},
+      {:or64, :r9, @flag_ipv4_invalid},
+      {:label, done_lbl}
+    ]
+
+    {eth_and_ipv4_checks ++ cache_ips ++ proto_and_flag ++ l4_insns ++ tail, st}
+  end
+
+  defp lower_op(%Op{op: :alloc_stack}, st), do: {[], st}
+
+  defp lower_op(%Op{op: :drop_invalid, args: args} = op, st) do
+    {hit_lbl, st} = fresh_label(st, :drop_invalid_hit)
+    {cont_lbl, st} = fresh_label(st, :drop_invalid_cont)
+
+    {hit_side_effects, st} = emit_match_side_effects(op, args, :drop, st)
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    insns =
+      [
+        src_marker(op),
+        {:mov64, :r1, :r9},
+        {:and64, :r1, @flag_eth_ok},
+        {:jeq64, :r1, 0, hit_lbl},
+        {:mov64, :r1, :r9},
+        {:and64, :r1, @flag_ipv4_invalid},
+        {:jeq64, :r1, 0, cont_lbl},
+        {:label, hit_lbl}
+      ] ++
+        hit_side_effects ++
+        emit_return(st.prog.hook, :drop) ++
+        [{:label, cont_lbl}] ++
+        cont_dbg
+
+    {insns, st}
+  end
+
+  defp lower_op(%Op{op: :match_l4_port, args: args} = op, st) do
+    proto_num = if args.proto == :udp, do: 17, else: 6
+    port_slot = if Map.get(args, :direction, :dport) == :sport, do: @slot_l4_sport, else: @slot_l4_dport
+    ports = args.ports
+    action = Map.get(args, :action, :drop)
+
+    {cont_lbl, st} = fresh_label(st, :l4_cont)
+    {hit_side_effects, st} = emit_match_side_effects(op, args, action, st)
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    {port_check_insns, st} =
+      case ports do
+        [single_port] ->
+          {[{:jne64, :r1, htons(single_port), cont_lbl}], st}
+
+        many_ports ->
+          {hit_lbl, st} = fresh_label(st, :l4_hit)
+
+          checks =
+            Enum.map(many_ports, fn p -> {:jeq64, :r1, htons(p), hit_lbl} end) ++
+              [{:ja, cont_lbl}, {:label, hit_lbl}]
+
+          {checks, st}
+      end
+
+    insns =
+      [
+        src_marker(op),
+        {:mov64, :r1, :r9},
+        {:and64, :r1, @flag_l4_ok},
+        {:jeq64, :r1, 0, cont_lbl},
+        {:mov64, :r1, :r9},
+        {:rsh64, :r1, 8},
+        {:and64, :r1, 0xFF},
+        {:jne64, :r1, proto_num, cont_lbl},
+        {:ldx_mem, :h, :r1, :r10, port_slot}
+      ] ++
+        port_check_insns ++
+        hit_side_effects ++
+        emit_return(st.prog.hook, action) ++
+        [{:label, cont_lbl}] ++
+        cont_dbg
+
+    {insns, st}
+  end
+
+  defp lower_op(%Op{op: :blocklist_lookup, args: args} = op, st) do
+    map_def = fetch_map!(st, args.map)
+    ip_slot = if Map.get(args, :field, :src) == :dst, do: @slot_ipv4_dst, else: @slot_ipv4_src
+    action = Map.get(args, :action, :drop)
+
+    {cont_lbl, st} = fresh_label(st, :bl_cont)
+    {hit_side_effects, st} = emit_match_side_effects(op, args, action, st)
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    key_setup =
+      if map_def.kind == :lpm_trie do
+        [
+          {:st_mem, :w, :r10, -8, 32},
+          {:ldx_mem, :w, :r1, :r10, ip_slot},
+          {:stx_mem, :w, :r10, :r1, -4},
+          {:mov64, :r2, :r10},
+          {:add64, :r2, -8}
+        ]
+      else
+        [
+          {:ldx_mem, :w, :r1, :r10, ip_slot},
+          {:stx_mem, :w, :r10, :r1, -4},
+          {:mov64, :r2, :r10},
+          {:add64, :r2, -4}
+        ]
+      end
+
+    insns =
+      [
+        src_marker(op),
+        {:mov64, :r1, :r9},
+        {:and64, :r1, @flag_ipv4_ok},
+        {:jeq64, :r1, 0, cont_lbl}
+      ] ++
+        key_setup ++
+        [
+          {:ld_map_fd, :r1, map_def.name},
+          {:call, :map_lookup_elem},
+          {:jeq64, :r0, 0, cont_lbl}
+        ] ++
+        hit_side_effects ++
+        emit_return(st.prog.hook, action) ++
+        [{:label, cont_lbl}] ++
+        cont_dbg
+
+    {insns, st}
+  end
+
+  defp lower_op(%Op{op: :count_packets, args: args} = op, st) do
+    map_def = fetch_map!(st, args.map)
+    slot = Map.get(args, :slot, 0)
+    bytes = Map.get(args, :bytes, false)
+    byte_slot = Map.get(args, :byte_slot, 1)
+
+    {pkt_inc, st} = emit_counter_inc(map_def, slot, 1, st)
+
+    {byte_inc, st} =
+      if bytes do
+        emit_byte_counter_inc(map_def, byte_slot, st)
+      else
+        {[], st}
+      end
+
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    {[src_marker(op)] ++ pkt_inc ++ byte_inc ++ cont_dbg, st}
+  end
+
+  defp lower_op(%Op{op: :count_tracepoint, args: args} = op, st) do
+    map_def = fetch_map!(st, args.map)
+    slot = Map.get(args, :slot, 0)
+    {inc, st} = emit_counter_inc(map_def, slot, 1, st)
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    {[src_marker(op)] ++ inc ++ cont_dbg, st}
+  end
+
+  defp lower_op(%Op{op: :emit_ringbuf, args: args} = op, st) do
+    stream_def = fetch_map!(st, args.stream)
+    action = Map.get(args, :action, :cont)
+    every = Map.get(args, :every, 1)
+
+    {emit_insns, st} =
+      if every > 1 do
+        {sample_slot, st} = alloc_sampler_slot(st)
+        {skip_lbl, st} = fresh_label(st, :sample_skip)
+        {check_insns, st} = emit_sample_check(sample_slot, every, skip_lbl, st)
+        {rb_insns, st} = emit_ringbuf_record(stream_def.name, op.plug_id, action, st)
+        {check_insns ++ rb_insns ++ [{:label, skip_lbl}], st}
+      else
+        emit_ringbuf_record(stream_def.name, op.plug_id, action, st)
+      end
+
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    {[src_marker(op)] ++ emit_insns ++ cont_dbg, st}
+  end
+
+  defp lower_op(%Op{op: :return, args: args} = op, st) do
+    action = Map.fetch!(args, :action)
+    {dbg, st} = maybe_emit_debug_trace(op, action, st)
+    {[src_marker(op)] ++ dbg ++ emit_return(st.prog.hook, action), st}
+  end
+
+  defp lower_epilogue(%{prog: %Program{ops: ops} = prog} = st) do
+    ends_with_return? =
+      case List.last(ops) do
+        %Op{op: :return} -> true
+        _ -> false
+      end
+
+    if ends_with_return? do
+      {[], st}
+    else
+      action = prog.default_action
+      src = {:src, %{plug: nil, plug_id: 0, op: :default_return, file: nil, line: nil, desc: "default #{action}"}}
+      {dbg, st} = maybe_emit_debug_trace(%Op{op: :return, plug_id: 0}, action, st)
+      {[src] ++ dbg ++ emit_return(prog.hook, action), st}
+    end
+  end
+
+  defp emit_match_side_effects(op, args, action, st) do
+    {cnt_insns, st} =
+      case Map.get(args, :count) do
+        nil -> {[], st}
+        map_ref -> emit_counter_inc(fetch_map!(st, map_ref), 0, 1, st)
+      end
+
+    {rb_insns, st} =
+      case Map.get(args, :emit) do
+        nil ->
+          {[], st}
+
+        stream_ref ->
+          stream_def = fetch_map!(st, stream_ref)
+          emit_ringbuf_record(stream_def.name, op.plug_id, action, st)
+      end
+
+    {dbg_insns, st} = maybe_emit_debug_trace(op, action, st)
+    {cnt_insns ++ rb_insns ++ dbg_insns, st}
+  end
+
+  defp maybe_emit_debug_trace(_op, _action, %{ctx: %{debug_trace: false}} = st), do: {[], st}
+
+  defp maybe_emit_debug_trace(%Op{plug_id: plug_id}, action, %{ctx: %{debug_sample: sample}} = st) do
+    rb_name = IR.debug_ringbuf_name()
+
+    if sample > 1 do
+      {skip_lbl, st} = fresh_label(st, :dbg_skip)
+      {rb_insns, st} = emit_ringbuf_record(rb_name, plug_id, action, st)
+
+      insns =
+        [
+          {:mov64, :r1, :r9},
+          {:and64, :r1, @flag_debug_active},
+          {:jeq64, :r1, 0, skip_lbl}
+        ] ++ rb_insns ++ [{:label, skip_lbl}]
+
+      {insns, st}
+    else
+      emit_ringbuf_record(rb_name, plug_id, action, st)
+    end
+  end
+
+  defp emit_counter_inc(%MapDef{name: map_name, kind: kind}, slot, delta, st) do
+    {done_lbl, st} = fresh_label(st, :cnt_done)
+
+    inc_body =
+      if kind == :percpu_array do
+        [
+          {:ldx_mem, :dw, :r1, :r0, 0},
+          {:add64, :r1, delta},
+          {:stx_mem, :dw, :r0, :r1, 0}
+        ]
+      else
+        [
+          {:mov64, :r1, delta},
+          {:atomic_add64, :r0, 0, :r1}
+        ]
+      end
+
+    insns =
+      [
+        {:st_mem, :w, :r10, -4, slot},
+        {:mov64, :r2, :r10},
+        {:add64, :r2, -4},
+        {:ld_map_fd, :r1, map_name},
+        {:call, :map_lookup_elem},
+        {:jeq64, :r0, 0, done_lbl}
+      ] ++ inc_body ++ [{:label, done_lbl}]
+
+    {insns, st}
+  end
+
+  defp emit_byte_counter_inc(%MapDef{name: map_name, kind: kind}, byte_slot, st) do
+    {done_lbl, st} = fresh_label(st, :byte_cnt_done)
+
+    inc_body =
+      if kind == :percpu_array do
+        [
+          {:mov64, :r1, :r8},
+          {:sub64, :r1, :r7},
+          {:ldx_mem, :dw, :r2, :r0, 0},
+          {:add64, :r2, :r1},
+          {:stx_mem, :dw, :r0, :r2, 0}
+        ]
+      else
+        [
+          {:mov64, :r1, :r8},
+          {:sub64, :r1, :r7},
+          {:atomic_add64, :r0, 0, :r1}
+        ]
+      end
+
+    insns =
+      [
+        {:st_mem, :w, :r10, -4, byte_slot},
+        {:mov64, :r2, :r10},
+        {:add64, :r2, -4},
+        {:ld_map_fd, :r1, map_name},
+        {:call, :map_lookup_elem},
+        {:jeq64, :r0, 0, done_lbl}
+      ] ++ inc_body ++ [{:label, done_lbl}]
+
+    {insns, st}
+  end
+
+  defp emit_ringbuf_record(stream_name, plug_id, action, st) do
+    drop_map_name = IR.drop_counter_name(stream_name)
+    action_code = Packet.encode_action_code(action)
+    {drop_lbl, st} = fresh_label(st, :rb_drop)
+    {done_lbl, st} = fresh_label(st, :rb_done)
+
+    payload_writes =
+      if st.hdrs.needs_header_cache do
+        [
+          {:st_mem, :h, :r0, 0, plug_id},
+          {:st_mem, :h, :r0, 2, action_code},
+          {:ldx_mem, :w, :r1, :r10, @slot_ipv4_src},
+          {:stx_mem, :w, :r0, :r1, 4},
+          {:ldx_mem, :w, :r1, :r10, @slot_ipv4_dst},
+          {:stx_mem, :w, :r0, :r1, 8},
+          {:ldx_mem, :h, :r1, :r10, @slot_l4_sport},
+          {:stx_mem, :h, :r0, :r1, 12},
+          {:ldx_mem, :h, :r1, :r10, @slot_l4_dport},
+          {:stx_mem, :h, :r0, :r1, 14}
+        ]
+      else
+        [
+          {:st_mem, :h, :r0, 0, plug_id},
+          {:st_mem, :h, :r0, 2, action_code},
+          {:st_mem, :w, :r0, 4, 0},
+          {:st_mem, :w, :r0, 8, 0},
+          {:st_mem, :w, :r0, 12, 0}
+        ]
+      end
+
+    insns =
+      [
+        {:ld_map_fd, :r1, stream_name},
+        {:mov64, :r2, 16},
+        {:mov64, :r3, 0},
+        {:call, :ringbuf_reserve},
+        {:jeq64, :r0, 0, drop_lbl}
+      ] ++
+        payload_writes ++
+        [
+          {:mov64, :r1, :r0},
+          {:mov64, :r2, 0},
+          {:call, :ringbuf_submit},
+          {:ja, done_lbl},
+          {:label, drop_lbl},
+          {:st_mem, :w, :r10, -4, 0},
+          {:mov64, :r2, :r10},
+          {:add64, :r2, -4},
+          {:ld_map_fd, :r1, drop_map_name},
+          {:call, :map_lookup_elem},
+          {:jeq64, :r0, 0, done_lbl},
+          {:ldx_mem, :dw, :r1, :r0, 0},
+          {:add64, :r1, 1},
+          {:stx_mem, :dw, :r0, :r1, 0},
+          {:label, done_lbl}
+        ]
+
+    {insns, st}
+  end
+
+  defp emit_sample_check(slot, every, skip_lbl, st) do
+    mod_op =
+      if band(every, every - 1) == 0 do
+        {:and64, :r1, every - 1}
+      else
+        {:mod64, :r1, every}
+      end
+
+    insns = [
+      {:st_mem, :w, :r10, -4, slot},
+      {:mov64, :r2, :r10},
+      {:add64, :r2, -4},
+      {:ld_map_fd, :r1, IR.sample_counter_name()},
+      {:call, :map_lookup_elem},
+      {:jeq64, :r0, 0, skip_lbl},
+      {:ldx_mem, :dw, :r1, :r0, 0},
+      {:mov64, :r2, :r1},
+      {:add64, :r2, 1},
+      {:stx_mem, :dw, :r0, :r2, 0},
+      mod_op,
+      {:jne64, :r1, 0, skip_lbl}
+    ]
+
+    {insns, st}
+  end
+
+  defp emit_return({:tracepoint, _}, _action), do: [{:mov32, :r0, 0}, :exit]
+
+  defp emit_return(hook, action) do
+    code = hook_return_code(hook, action)
+
+    if code < 0 do
+      [{:mov64, :r0, code}, :exit]
+    else
+      [{:mov32, :r0, code}, :exit]
+    end
+  end
+
+  defp hook_return_code(:xdp, :aborted), do: 0
+  defp hook_return_code(:xdp, :drop), do: 1
+  defp hook_return_code(:xdp, :pass), do: 2
+  defp hook_return_code(:xdp, :tx), do: 3
+  defp hook_return_code(:xdp, :redirect), do: 4
+  defp hook_return_code({:tcx, _}, :next), do: -1
+  defp hook_return_code({:tcx, _}, :pass), do: 0
+  defp hook_return_code({:tcx, _}, :drop), do: 2
+  defp hook_return_code({:tcx, _}, :redirect), do: 7
+
+  defp ctx_offsets(:xdp), do: {@xdp_data_off, @xdp_data_end_off}
+  defp ctx_offsets({:tcx, _}), do: {@skb_data_off, @skb_data_end_off}
+
+  defp htons(val) when is_integer(val) do
+    ((val &&& 0xFF) <<< 8) ||| ((val >>> 8) &&& 0xFF)
+  end
+
+  defp fetch_map!(%{ctx: %{maps_by_id: bi, maps_by_name: bn}}, ref) when is_atom(ref) do
+    Map.get(bi, ref) || Map.fetch!(bn, Atom.to_string(ref))
+  end
+
+  defp fetch_map!(%{ctx: %{maps_by_name: bn}}, ref) when is_binary(ref) do
+    Map.fetch!(bn, ref)
+  end
+
+  defp fresh_label(%{next_lbl: n} = st, prefix) do
+    {:"#{prefix}_#{n}", %{st | next_lbl: n + 1}}
+  end
+
+  defp alloc_sampler_slot(%{next_sampler_slot: slot} = st) do
+    {slot, %{st | next_sampler_slot: slot + 1}}
+  end
+
+  defp src_marker(%Op{} = op) do
+    {:src,
+     %{
+       plug: op.plug,
+       plug_id: op.plug_id,
+       op: op.op,
+       file: op.file,
+       line: op.line,
+       desc: op.desc
+     }}
+  end
+
+  # ==================== Built-in Low-Level Generators (Preserved) ====================
+
   @doc """
   Builds a ready-to-load XDP program in pure Elixir that counts packets in a
   BTF-defined `BPF_MAP_TYPE_ARRAY` or `BPF_MAP_TYPE_PERCPU_ARRAY` map
   (`key: u32`, `value: u64`) and returns `XDP_PASS` (2) by default.
-
-  Options:
-    * `:name` - program name (default `"pure_xdp_counter"`)
-    * `:map_name` - counter map name (default `"pkt_cnt"`)
-    * `:action` - XDP return code (default `2` for `XDP_PASS`)
-    * `:max_entries` - map capacity (default `1`)
-    * `:key_index` - counter array index (default `0`)
-    * `:percpu` - when `true` (or `map_type: :percpu_array`), uses
-      `BPF_MAP_TYPE_PERCPU_ARRAY` (6) with lock-free load-add-store increments
-      instead of `BPF_ATOMIC`
   """
   def xdp_packet_counter(opts \\ []) do
     prog_name = Keyword.get(opts, :name, "pure_xdp_counter")
@@ -229,11 +1060,14 @@ defmodule Refract.Compiler.Pure do
   defp assemble(instructions, maps) do
     map_names = MapSet.new(maps, & &1.name)
 
-    # Pass 1: assign instruction indices (each normal insn = 1 slot, ld_map_fd = 2 slots)
+    # Pass 1: assign instruction indices (normal insn = 1 slot, ld_map_fd/ld_imm64 = 2 slots)
     {labels, _total_slots} =
       Enum.reduce(instructions, {%{}, 0}, fn
         {:label, name}, {lbls, slot} ->
           {Map.put(lbls, name, slot), slot}
+
+        {:src, _meta}, acc ->
+          acc
 
         {:ld_map_fd, _dst, _map_name}, {lbls, slot} ->
           {lbls, slot + 2}
@@ -245,30 +1079,39 @@ defmodule Refract.Compiler.Pure do
           {lbls, slot + 1}
       end)
 
-    # Pass 2: encode bytes and collect map relocations
+    # Pass 2: encode bytes, collect map relocations, and build insn -> source map
     result =
-      Enum.reduce_while(instructions, {[], [], 0}, fn
+      Enum.reduce_while(instructions, {[], [], %{}, nil, 0}, fn
         {:label, _name}, acc ->
           {:cont, acc}
 
-        {:ld_map_fd, dst, map_name}, {bins, rels, slot} ->
+        {:src, meta}, {bins, rels, sm, _cur_src, slot} ->
+          {:cont, {bins, rels, sm, meta, slot}}
+
+        {:ld_map_fd, dst, map_name}, {bins, rels, sm, cur_src, slot} ->
           if MapSet.member?(map_names, map_name) do
             d = reg!(dst)
             bin = encode_ld_imm64(d, 0, 0)
             rel = %{offset: slot * 8, map_name: map_name}
-            {:cont, {[bin | bins], [rel | rels], slot + 2}}
+            sm = maybe_put_src(sm, slot, cur_src)
+            {:cont, {[bin | bins], [rel | rels], sm, cur_src, slot + 2}}
           else
             {:halt, {:error, {:unknown_map, map_name}}}
           end
 
-        {:ld_imm64, dst, imm64}, {bins, rels, slot} when is_integer(imm64) ->
+        {:ld_imm64, dst, imm64}, {bins, rels, sm, cur_src, slot} when is_integer(imm64) ->
           bin = encode_ld_imm64(reg!(dst), 0, imm64)
-          {:cont, {[bin | bins], rels, slot + 2}}
+          sm = maybe_put_src(sm, slot, cur_src)
+          {:cont, {[bin | bins], rels, sm, cur_src, slot + 2}}
 
-        insn, {bins, rels, slot} ->
+        insn, {bins, rels, sm, cur_src, slot} ->
           case encode_insn(insn, slot, labels) do
-            {:ok, bin} -> {:cont, {[bin | bins], rels, slot + 1}}
-            {:error, _} = err -> {:halt, err}
+            {:ok, bin} ->
+              sm = maybe_put_src(sm, slot, cur_src)
+              {:cont, {[bin | bins], rels, sm, cur_src, slot + 1}}
+
+            {:error, _} = err ->
+              {:halt, err}
           end
       end)
 
@@ -276,10 +1119,13 @@ defmodule Refract.Compiler.Pure do
       {:error, _} = err ->
         err
 
-      {bins, rels, _slots} ->
-        {:ok, bins |> Enum.reverse() |> IO.iodata_to_binary(), Enum.reverse(rels)}
+      {bins, rels, sm, _cur_src, _slots} ->
+        {:ok, bins |> Enum.reverse() |> IO.iodata_to_binary(), Enum.reverse(rels), sm}
     end
   end
+
+  defp maybe_put_src(sm, _slot, nil), do: sm
+  defp maybe_put_src(sm, slot, meta), do: Map.put(sm, slot, meta)
 
   defp encode_insn(:exit, _slot, _labels), do: {:ok, insn8(0x95, 0, 0, 0, 0)}
 
@@ -330,11 +1176,20 @@ defmodule Refract.Compiler.Pure do
   defp encode_insn({:sub32, dst, imm}, _s, _l) when is_integer(imm),
     do: {:ok, insn8(0x14, reg!(dst), 0, 0, imm)}
 
+  defp encode_insn({:and64, dst, src}, _s, _l) when is_atom(src),
+    do: {:ok, insn8(0x5F, reg!(dst), reg!(src), 0, 0)}
+
   defp encode_insn({:and64, dst, imm}, _s, _l) when is_integer(imm),
     do: {:ok, insn8(0x57, reg!(dst), 0, 0, imm)}
 
+  defp encode_insn({:or64, dst, src}, _s, _l) when is_atom(src),
+    do: {:ok, insn8(0x4F, reg!(dst), reg!(src), 0, 0)}
+
   defp encode_insn({:or64, dst, imm}, _s, _l) when is_integer(imm),
     do: {:ok, insn8(0x47, reg!(dst), 0, 0, imm)}
+
+  defp encode_insn({:xor64, dst, src}, _s, _l) when is_atom(src),
+    do: {:ok, insn8(0xAF, reg!(dst), reg!(src), 0, 0)}
 
   defp encode_insn({:xor64, dst, imm}, _s, _l) when is_integer(imm),
     do: {:ok, insn8(0xA7, reg!(dst), 0, 0, imm)}
@@ -344,6 +1199,9 @@ defmodule Refract.Compiler.Pure do
 
   defp encode_insn({:rsh64, dst, imm}, _s, _l) when is_integer(imm),
     do: {:ok, insn8(0x77, reg!(dst), 0, 0, imm)}
+
+  defp encode_insn({:mod64, dst, imm}, _s, _l) when is_integer(imm) and imm > 0,
+    do: {:ok, insn8(0x97, reg!(dst), 0, 0, imm)}
 
   # Memory load/store and atomic add
   defp encode_insn({:ldx_mem, sz, dst, src, off}, _s, _l),
@@ -369,7 +1227,20 @@ defmodule Refract.Compiler.Pure do
   end
 
   defp encode_insn({op, dst, rhs, label}, slot, labels)
-       when op in [:jeq64, :jne64, :jgt64, :jge64, :jlt64, :jle64] do
+       when op in [
+              :jeq64,
+              :jne64,
+              :jgt64,
+              :jge64,
+              :jlt64,
+              :jle64,
+              :jeq32,
+              :jne32,
+              :jgt32,
+              :jge32,
+              :jlt32,
+              :jle32
+            ] do
     with {:ok, rel} <- label_rel_offset(label, slot, labels) do
       {imm_op, reg_op} = jmp_ops!(op)
 
@@ -427,10 +1298,16 @@ defmodule Refract.Compiler.Pure do
   defp jmp_ops!(:jlt64), do: {0xA5, 0xAD}
   defp jmp_ops!(:jle64), do: {0xB5, 0xBD}
 
-  # ==================== BTF & BTF.ext Builder ====================
+  defp jmp_ops!(:jeq32), do: {0x16, 0x1E}
+  defp jmp_ops!(:jne32), do: {0x56, 0x5E}
+  defp jmp_ops!(:jgt32), do: {0x26, 0x2E}
+  defp jmp_ops!(:jge32), do: {0x36, 0x3E}
+  defp jmp_ops!(:jlt32), do: {0xA6, 0xAE}
+  defp jmp_ops!(:jle32), do: {0xB6, 0xBE}
 
-  defp build_btf(prog_sec_name, prog_name, license_len, maps) do
-    # String table always starts with NUL byte at offset 0
+  # ==================== Multi-Program BTF & BTF.ext Builder ====================
+
+  defp build_btf_multi(sec_groups, license_len, maps) do
     st = %{bin: <<0>>, map: %{"" => 0}}
     types = []
     next_id = 1
@@ -445,6 +1322,9 @@ defmodule Refract.Compiler.Pure do
     {st, u64_off} = btf_str(st, "__u64")
     {id_u64, types, next_id} = btf_add_int(types, next_id, u64_off, 8, 0, 64)
 
+    {st, u16_off} = btf_str(st, "__u16")
+    {id_u16, types, next_id} = btf_add_int(types, next_id, u16_off, 2, 0, 16)
+
     {st, u8_off} = btf_str(st, "__u8")
     {id_u8, types, next_id} = btf_add_int(types, next_id, u8_off, 1, 0, 8)
 
@@ -456,16 +1336,28 @@ defmodule Refract.Compiler.Pure do
 
     # Void pointer for ctx argument
     {id_void_ptr, types, next_id} = btf_add_ptr(types, next_id, 0)
-
-    # Program FUNC_PROTO + FUNC
     {st, ctx_off} = btf_str(st, "ctx")
 
-    {id_proto, types, next_id} =
-      btf_add_func_proto(types, next_id, id_int, [{ctx_off, id_void_ptr}])
+    # Emit FUNC_PROTO + FUNC for every program across all sections
+    {st, types, next_id, func_info_sections} =
+      Enum.reduce(sec_groups, {st, types, next_id, []}, fn sec, {st, types, nid, fis_acc} ->
+        {st, sec_btf_off} = btf_str(st, sec.section)
 
-    {st, prog_off} = btf_str(st, prog_name)
-    {id_func, types, next_id} = btf_add_func(types, next_id, prog_off, id_proto, @btf_func_global)
-    {st, prog_sec_btf_off} = btf_str(st, prog_sec_name)
+        {st, types, nid, recs} =
+          Enum.reduce(sec.programs, {st, types, nid, []}, fn p, {st, types, nid, r_acc} ->
+            {id_proto, types, nid} =
+              btf_add_func_proto(types, nid, id_int, [{ctx_off, id_void_ptr}])
+
+            {st, prog_off} = btf_str(st, p.name)
+            {id_func, types, nid} = btf_add_func(types, nid, prog_off, id_proto, @btf_func_global)
+            {st, types, nid, [{p.sec_byte_off, id_func} | r_acc]}
+          end)
+
+        fis = %{sec_btf_off: sec_btf_off, records: Enum.reverse(recs)}
+        {st, types, nid, [fis | fis_acc]}
+      end)
+
+    func_info_sections = Enum.reverse(func_info_sections)
 
     # License VAR + DATASEC("license")
     {id_lic_arr, types, next_id} = btf_add_array(types, next_id, id_char, id_arr_sz, license_len)
@@ -479,7 +1371,27 @@ defmodule Refract.Compiler.Pure do
     {_id_lic_sec, types, next_id} =
       btf_add_datasec(types, next_id, lic_sec_off, license_len, [{id_lic_var, 0, license_len}])
 
-    base_types = %{u8: id_u8, u32: id_u32, u64: id_u64, int: id_int}
+    base_types = %{u8: id_u8, u16: id_u16, u32: id_u32, u64: id_u64, int: id_int}
+
+    # Optional LPM IPv4 key struct (emitted only when at least one map uses :lpm_ipv4)
+    has_lpm_ipv4 =
+      Enum.any?(maps, fn m ->
+        Map.get(m, :key_type) == :lpm_ipv4 or Map.get(m, :type) == :lpm_trie
+      end)
+
+    {st, types, next_id, base_types} =
+      if has_lpm_ipv4 do
+        {st, s_off} = btf_str(st, "refract_lpm_v4")
+        {st, p_off} = btf_str(st, "prefixlen")
+        {st, d_off} = btf_str(st, "addr")
+
+        {id_lpm, types, next_id} =
+          btf_add_struct(types, next_id, s_off, 8, [{p_off, id_u32, 0}, {d_off, id_u32, 32}])
+
+        {st, types, next_id, Map.put(base_types, :lpm_ipv4, id_lpm)}
+      else
+        {st, types, next_id, base_types}
+      end
 
     # BTF-defined maps (if any)
     {st, types, _next_id, map_layout} =
@@ -510,10 +1422,19 @@ defmodule Refract.Compiler.Pure do
         byte_size(types_bin)::little-32, byte_size(types_bin)::little-32,
         byte_size(str_bin)::little-32>>
 
-    # Minimal .BTF.ext with a single valid func_info record at insn_off=0 -> id_func
+    # .BTF.ext func_info subsection: single rec_size=8 followed by one btf_ext_info_sec per section
     func_info_body =
-      <<8::little-32, prog_sec_btf_off::little-32, 1::little-32, 0::little-32,
-        id_func::little-32>>
+      IO.iodata_to_binary([
+        <<8::little-32>>,
+        Enum.map(func_info_sections, fn %{sec_btf_off: sec_off, records: recs} ->
+          [
+            <<sec_off::little-32, length(recs)::little-32>>,
+            Enum.map(recs, fn {insn_byte_off, func_id} ->
+              <<insn_byte_off::little-32, func_id::little-32>>
+            end)
+          ]
+        end)
+      ])
 
     func_info_len = byte_size(func_info_body)
 
@@ -533,6 +1454,7 @@ defmodule Refract.Compiler.Pure do
       end
 
     max_entries = Map.fetch!(m, :max_entries)
+    map_flags = Map.get(m, :map_flags, 0)
 
     # __uint(type, map_type_id)
     {id_type_arr, types, nid} = btf_add_array(types, nid, base_types.u32, id_arr_sz, map_type_id)
@@ -549,8 +1471,12 @@ defmodule Refract.Compiler.Pure do
       if map_type_id == @map_types.ringbuf do
         {st, types, nid, [{type_field_off, id_type_ptr, 0}, {max_field_off, id_max_ptr, 64}]}
       else
-        key_btf_id = resolve_btf_scalar!(Map.get(m, :key_type, :u32), base_types)
-        val_btf_id = resolve_btf_scalar!(Map.get(m, :value_type, :u64), base_types)
+        {key_btf_id, types, nid} =
+          resolve_btf_type!(Map.get(m, :key_type, :u32), types, nid, base_types, id_arr_sz)
+
+        {val_btf_id, types, nid} =
+          resolve_btf_type!(Map.get(m, :value_type, :u64), types, nid, base_types, id_arr_sz)
+
         {id_key_ptr, types, nid} = btf_add_ptr(types, nid, key_btf_id)
         {id_val_ptr, types, nid} = btf_add_ptr(types, nid, val_btf_id)
         {st, key_field_off} = btf_str(st, "key")
@@ -565,6 +1491,17 @@ defmodule Refract.Compiler.Pure do
          ]}
       end
 
+    {st, types, nid, members} =
+      if is_integer(map_flags) and map_flags > 0 do
+        {id_flags_arr, types, nid} = btf_add_array(types, nid, base_types.u32, id_arr_sz, map_flags)
+        {id_flags_ptr, types, nid} = btf_add_ptr(types, nid, id_flags_arr)
+        {st, flags_field_off} = btf_str(st, "map_flags")
+        bit_off = length(members) * 64
+        {st, types, nid, members ++ [{flags_field_off, id_flags_ptr, bit_off}]}
+      else
+        {st, types, nid, members}
+      end
+
     struct_sz = length(members) * 8
     {id_struct, types, nid} = btf_add_struct(types, nid, 0, struct_sz, members)
     {st, map_name_off} = btf_str(st, m.name)
@@ -572,8 +1509,13 @@ defmodule Refract.Compiler.Pure do
     {st, types, nid, id_var, struct_sz}
   end
 
-  defp resolve_btf_scalar!(kind, base_types) do
-    Map.fetch!(base_types, kind)
+  defp resolve_btf_type!({:bytes, n}, types, nid, base_types, id_arr_sz)
+       when is_integer(n) and n > 0 do
+    btf_add_array(types, nid, base_types.u8, id_arr_sz, n)
+  end
+
+  defp resolve_btf_type!(kind, types, nid, base_types, _id_arr_sz) do
+    {Map.fetch!(base_types, kind), types, nid}
   end
 
   defp btf_str(%{bin: bin, map: map} = st, str) do
@@ -662,13 +1604,16 @@ defmodule Refract.Compiler.Pure do
     {nid, [[hdr | body] | types], nid + 1}
   end
 
-  # ==================== ELF64 Relocatable Builder ====================
+  # ==================== Multi-Program ELF64 Relocatable Builder ====================
 
-  defp build_elf(prog_sec_name, prog_name, license, maps, code_bin, map_relocs) do
+  defp build_elf_multi(compiled_progs, license, maps) do
     license_bin = license <> <<0>>
-    {btf_bin, btf_ext_bin, map_layout} = build_btf(prog_sec_name, prog_name, byte_size(license_bin), maps)
+    sec_groups = group_programs_by_section(compiled_progs)
+
+    {btf_bin, btf_ext_bin, map_layout} =
+      build_btf_multi(sec_groups, byte_size(license_bin), maps)
+
     has_maps = map_layout != []
-    has_rel = map_relocs != []
 
     maps_bin =
       if has_maps do
@@ -678,37 +1623,66 @@ defmodule Refract.Compiler.Pure do
         <<>>
       end
 
-    # Fixed section index assignment:
+    # Section indices:
     # 0: NULL
-    # 1: <prog_sec_name>
-    # 2: license
-    # 3: .BTF
-    # 4: .BTF.ext
-    # optional: .maps, .rel<prog_sec_name>
-    # followed by: .symtab, .strtab, .shstrtab
-    prog_idx = 1
-    lic_idx = 2
-    _btf_idx = 3
-    _btf_ext_idx = 4
+    # 1..K: executable program sections
+    # K+1: license
+    # K+2: .BTF
+    # K+3: .BTF.ext
+    # optional: .maps
+    # optional: .rel<sec> for each program section with relocs
+    # final 3: .symtab, .strtab, .shstrtab
+    {sec_groups_with_idx, next_idx} =
+      Enum.map_reduce(sec_groups, 1, fn sec, idx ->
+        {Map.put(sec, :sec_idx, idx), idx + 1}
+      end)
 
-    {maps_idx, idx} = if has_maps, do: {5, 6}, else: {nil, 5}
-    {_rel_idx, idx} = if has_rel, do: {idx, idx + 1}, else: {nil, idx}
+    lic_idx = next_idx
+    idx = next_idx + 3
+
+    {maps_idx, idx} = if has_maps, do: {idx, idx + 1}, else: {nil, idx}
+
+    rel_secs = Enum.filter(sec_groups_with_idx, fn s -> s.relocs != [] end)
+    idx = idx + length(rel_secs)
 
     symtab_idx = idx
     strtab_idx = idx + 1
     shstrtab_idx = idx + 2
 
     # Build .strtab + .symtab
-    # Symbol 0: null
-    # Symbol 1: prog_name (GLOBAL FUNC in prog_idx)
-    # Symbol 2: _license (GLOBAL OBJECT in lic_idx)
-    # Symbol 3..: maps (GLOBAL OBJECT in maps_idx)
+    # Symbol 0: null (LOCAL)
+    # Symbol 1..P: program GLOBAL FUNC symbols
+    # Next: _license GLOBAL OBJECT
+    # Remaining: maps GLOBAL OBJECT
     str = %{bin: <<0>>, map: %{"" => 0}}
-    {str, prog_sym_off} = btf_str(str, prog_name)
+
+    {str, prog_syms} =
+      Enum.reduce(sec_groups_with_idx, {str, []}, fn sec, {st, syms} ->
+        Enum.reduce(sec.programs, {st, syms}, fn p, {st, syms} ->
+          {st, off} = btf_str(st, p.name)
+
+          sym =
+            elf64_sym(
+              off,
+              sym_info(@stb_global, @stt_func),
+              sec.sec_idx,
+              p.sec_byte_off,
+              byte_size(p.code_bin)
+            )
+
+          {st, [sym | syms]}
+        end)
+      end)
+
+    prog_syms = Enum.reverse(prog_syms)
+
     {str, lic_sym_off} = btf_str(str, "_license")
+    lic_sym = elf64_sym(lic_sym_off, sym_info(@stb_global, @stt_object), lic_idx, 0, byte_size(license_bin))
+
+    first_map_sym_idx = 1 + length(prog_syms) + 1
 
     {str, map_syms, map_sym_indices} =
-      Enum.reduce(map_layout, {str, [], %{}, 3}, fn e, {st, syms, idx_map, sym_i} ->
+      Enum.reduce(map_layout, {str, [], %{}, first_map_sym_idx}, fn e, {st, syms, idx_map, sym_i} ->
         {st, off} = btf_str(st, e.name)
         sym = elf64_sym(off, sym_info(@stb_global, @stt_object), maps_idx, e.offset, e.size)
         {st, [sym | syms], Map.put(idx_map, e.name, sym_i), sym_i + 1}
@@ -720,67 +1694,82 @@ defmodule Refract.Compiler.Pure do
     symtab_bin =
       IO.iodata_to_binary([
         elf64_sym(0, 0, 0, 0, 0),
-        elf64_sym(prog_sym_off, sym_info(@stb_global, @stt_func), prog_idx, 0, byte_size(code_bin)),
-        elf64_sym(lic_sym_off, sym_info(@stb_global, @stt_object), lic_idx, 0, byte_size(license_bin))
-        | map_syms
+        prog_syms,
+        lic_sym,
+        map_syms
       ])
 
-    rel_bin =
-      if has_rel do
-        Enum.map(map_relocs, fn %{offset: off, map_name: mname} ->
-          sym_i = Map.fetch!(map_sym_indices, mname)
-          r_info = (sym_i <<< 32) ||| @r_bpf_64_64
-          <<off::little-64, r_info::little-64>>
-        end)
-        |> IO.iodata_to_binary()
-      else
-        <<>>
-      end
-
-    # Section descriptors (excluding null section 0)
-    sec_specs =
-      [
+    prog_sec_specs =
+      Enum.map(sec_groups_with_idx, fn sec ->
         %{
-          name: prog_sec_name,
+          name: sec.section,
           type: @sht_progbits,
           flags: @shf_alloc ||| @shf_execinstr,
           link: 0,
           info: 0,
           align: 8,
           entsize: 0,
-          data: code_bin
-        },
-        %{
-          name: "license",
-          type: @sht_progbits,
-          flags: @shf_alloc ||| @shf_write,
-          link: 0,
-          info: 0,
-          align: 1,
-          entsize: 0,
-          data: license_bin
-        },
-        %{
-          name: ".BTF",
-          type: @sht_progbits,
-          flags: 0,
-          link: 0,
-          info: 0,
-          align: 4,
-          entsize: 0,
-          data: btf_bin
-        },
-        %{
-          name: ".BTF.ext",
-          type: @sht_progbits,
-          flags: 0,
-          link: 0,
-          info: 0,
-          align: 4,
-          entsize: 0,
-          data: btf_ext_bin
+          data: sec.code_bin
         }
-      ] ++
+      end)
+
+    rel_sec_specs =
+      Enum.map(rel_secs, fn sec ->
+        rel_bin =
+          sec.relocs
+          |> Enum.map(fn %{offset: off, map_name: mname} ->
+            sym_i = Map.fetch!(map_sym_indices, mname)
+            r_info = (sym_i <<< 32) ||| @r_bpf_64_64
+            <<off::little-64, r_info::little-64>>
+          end)
+          |> IO.iodata_to_binary()
+
+        %{
+          name: ".rel" <> sec.section,
+          type: @sht_rel,
+          flags: @shf_info_link,
+          link: symtab_idx,
+          info: sec.sec_idx,
+          align: 8,
+          entsize: 16,
+          data: rel_bin
+        }
+      end)
+
+    sec_specs =
+      prog_sec_specs ++
+        [
+          %{
+            name: "license",
+            type: @sht_progbits,
+            flags: @shf_alloc ||| @shf_write,
+            link: 0,
+            info: 0,
+            align: 1,
+            entsize: 0,
+            data: license_bin
+          },
+          %{
+            name: ".BTF",
+            type: @sht_progbits,
+            flags: 0,
+            link: 0,
+            info: 0,
+            align: 4,
+            entsize: 0,
+            data: btf_bin
+          },
+          %{
+            name: ".BTF.ext",
+            type: @sht_progbits,
+            flags: 0,
+            link: 0,
+            info: 0,
+            align: 4,
+            entsize: 0,
+            data: btf_ext_bin
+          }
+        ] ++
         if(has_maps,
           do: [
             %{
@@ -796,21 +1785,7 @@ defmodule Refract.Compiler.Pure do
           ],
           else: []
         ) ++
-        if(has_rel,
-          do: [
-            %{
-              name: ".rel" <> prog_sec_name,
-              type: @sht_rel,
-              flags: @shf_info_link,
-              link: symtab_idx,
-              info: prog_idx,
-              align: 8,
-              entsize: 16,
-              data: rel_bin
-            }
-          ],
-          else: []
-        ) ++
+        rel_sec_specs ++
         [
           %{
             name: ".symtab",
@@ -886,6 +1861,39 @@ defmodule Refract.Compiler.Pure do
       shoff_pad,
       Enum.reverse(shdrs)
     ])
+  end
+
+  defp group_programs_by_section(compiled_progs) do
+    {order, grouped} =
+      Enum.reduce(compiled_progs, {[], %{}}, fn p, {ord, acc} ->
+        if Map.has_key?(acc, p.section) do
+          {ord, Map.update!(acc, p.section, &[p | &1])}
+        else
+          {[p.section | ord], Map.put(acc, p.section, [p])}
+        end
+      end)
+
+    order
+    |> Enum.reverse()
+    |> Enum.map(fn sec_name ->
+      progs = grouped |> Map.fetch!(sec_name) |> Enum.reverse()
+
+      {placed_progs, code_parts, relocs, _off} =
+        Enum.reduce(progs, {[], [], [], 0}, fn p, {p_acc, c_acc, r_acc, off} ->
+          shifted_relocs = Enum.map(p.relocs, fn r -> %{r | offset: r.offset + off} end)
+          placed = Map.put(p, :sec_byte_off, off)
+
+          {[placed | p_acc], [p.code_bin | c_acc], [shifted_relocs | r_acc],
+           off + byte_size(p.code_bin)}
+        end)
+
+      %{
+        section: sec_name,
+        programs: Enum.reverse(placed_progs),
+        code_bin: code_parts |> Enum.reverse() |> IO.iodata_to_binary(),
+        relocs: relocs |> Enum.reverse() |> List.flatten()
+      }
+    end)
   end
 
   defp sym_info(bind, type), do: ((bind &&& 0xF) <<< 4) ||| (type &&& 0xF)
