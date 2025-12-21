@@ -8,9 +8,12 @@
 alias Refract.Compiler
 alias Refract.Link
 alias Refract.Map, as: BpfMap
+alias Refract.Packet
+alias Refract.Probe
 alias Refract.RingBuf
 alias Refract.Server
 alias Refract.Telemetry
+alias Refract.Test, as: BpfTest
 
 {opts, _, _} =
   OptionParser.parse(System.argv(),
@@ -848,4 +851,294 @@ H.assert!(pinned_link_id not in links_after_unpin, "unpin_and_stop must detach p
 H.assert!(not File.exists?(pin_dir), "unpin_and_stop must remove empty pin_dir")
 IO.puts("PROOF 10: PASS")
 
-IO.puts("\n=== ALL 10 LIVE PROOFS PASSED ===")
+# ---------------------------------------------------------------------------
+# PROOF 11: Kernel Capability Probing (Refract.Probe)
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 11: Refract.Probe Kernel Capabilities ---")
+{:ok, caps} = Refract.probe()
+
+IO.puts(
+  "probe: platform=#{caps.platform} kernel=#{caps.kernel_release} " <>
+    "btf=#{caps.btf_available} jit=#{caps.jit_enabled} " <>
+    "cap_bpf=#{caps.cap_bpf} cap_net_admin=#{caps.cap_net_admin} " <>
+    "lpm_trie=#{caps.maps.lpm_trie} lru_hash=#{caps.maps.lru_hash} " <>
+    "tcx=#{caps.links.tcx} link_update=#{caps.links.link_update}"
+)
+
+H.assert!(caps.platform == :linux and caps.supported == true, "must detect supported Linux host")
+H.assert!(caps.btf_available == true, "BTF must be available")
+H.assert!(caps.jit_enabled == true, "BPF JIT must be enabled")
+H.assert!(caps.maps.lpm_trie == true, "LPM_TRIE map must be supported")
+H.assert!(caps.maps.lru_hash == true, "LRU_HASH map must be supported")
+H.assert!(caps.links.tcx == true, "TCX link must be supported")
+H.assert!(caps.links.link_update == true, "BPF_LINK_UPDATE must be supported")
+H.assert!(Probe.check_requirement(caps, :xdp) == :ok, "xdp requirement must pass")
+H.assert!(Probe.check_requirement(caps, :tcx) == :ok, "tcx requirement must pass")
+H.assert!(Probe.check_requirement(caps, :lpm_trie) == :ok, "lpm_trie requirement must pass")
+IO.puts("PROOF 11: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 12: AOT Multi-Hook `use Refract` Module (XDP + TCX Sharing Maps)
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 12: Multi-Hook use Refract Module (XDP + TCX) ---")
+
+defmodule LiveVerifyGateway do
+  use Refract
+
+  counter :blocked_cnt
+  counter :total_cnt
+  blocklist :bad_cidrs, type: :lpm_ipv4, max_entries: 128
+  stream :alerts, ringbuf_kb: 64
+
+  xdp :ingress do
+    plug Refract.Plugs.DropInvalid
+    drop ipv4(src_in: :bad_cidrs), count: :blocked_cnt
+    drop udp(dport: 53), count: :blocked_cnt, emit: :alerts
+    plug Refract.Plugs.CountPackets, map: :total_cnt
+    plug Refract.Plugs.SampleRingBuf, stream: :alerts, every: 1
+    pass tcp(dport: 443)
+    default :pass
+  end
+
+  tcx :egress, direction: :egress do
+    drop tcp(dport: 25)
+    default :pass
+  end
+end
+
+{:ok, gw_srv} =
+  Refract.attach(
+    LiveVerifyGateway,
+    [ingress: {:xdp, ifname}, egress: {:tcx, ifname, :egress}],
+    ringbuf_map: "alerts",
+    on_event: {self(), :gw_alerts}
+  )
+
+:ok = Server.map_put_cidr(gw_srv, "bad_cidrs", "10.99.0.0/16", <<1::little-32>>)
+H.ping!(peer_ip, 5)
+gw_events = H.collect_events(:gw_alerts, 5)
+{:ok, gw_st} = Refract.status(gw_srv)
+{:ok, gw_total} = Server.map_lookup_percpu_sum_u64(gw_srv, "total_cnt", <<0::little-32>>)
+
+IO.puts(
+  "Multi-hook gateway: ingress_link=#{gw_st.hooks.ingress.link.id} " <>
+    "egress_link=#{gw_st.hooks.egress.link.id} total_cnt=#{gw_total} " <>
+    "alerts=#{length(gw_events)} ringbuf_drops=#{inspect(gw_st.ringbuf_drops)}"
+)
+
+H.assert!(gw_st.hooks.ingress.link.type == :xdp, "ingress hook must be XDP link")
+H.assert!(gw_st.hooks.egress.link.type == :tcx, "egress hook must be TCX link")
+H.assert!(gw_total >= 5, "expected >= 5 counted packets on multi-hook gateway")
+H.assert!(length(gw_events) >= 5, "expected >= 5 ringbuf alert samples")
+H.assert!(gw_st.ringbuf_drops["alerts"] == 0, "expected 0 alerts ringbuf drops")
+
+# ---------------------------------------------------------------------------
+# PROOF 16 (Part A): Live Zero-Downtime debug/2 -> Trace Events -> undebug/1
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 16: Live Zero-Downtime Refract.debug/2 & undebug/1 ---")
+pre_dbg_ingress_link = gw_st.hooks.ingress.link.id
+pre_dbg_egress_link = gw_st.hooks.egress.link.id
+{:ok, pre_dbg_cnt} = Server.map_lookup_percpu_sum_u64(gw_srv, "total_cnt", <<0::little-32>>)
+
+dbg_parent = self()
+
+{:ok, dbg_meta} =
+  Refract.debug(gw_srv,
+    sample: 1,
+    on_event: fn ev -> send(dbg_parent, {:dbg_trace, ev}) end
+  )
+
+H.ping!(peer_ip, 5)
+
+dbg_traces =
+  Stream.repeatedly(fn ->
+    receive do
+      {:dbg_trace, ev} -> ev
+    after
+      300 -> :done
+    end
+  end)
+  |> Enum.take_while(&(&1 != :done))
+
+{:ok, dbg_st} = Refract.status(gw_srv)
+{:ok, mid_dbg_cnt} = Server.map_lookup_percpu_sum_u64(gw_srv, "total_cnt", <<0::little-32>>)
+{:ok, undbg_meta} = Refract.undebug(gw_srv)
+H.ping!(peer_ip, 5)
+{:ok, post_dbg_st} = Refract.status(gw_srv)
+{:ok, post_dbg_cnt} = Server.map_lookup_percpu_sum_u64(gw_srv, "total_cnt", <<0::little-32>>)
+
+IO.puts(
+  "debug/undebug: debug_compile=#{dbg_meta.compile_us} us debug_swap=#{dbg_meta.link_update_us} us " <>
+    "undebug_swap=#{undbg_meta.link_update_us} us traces=#{length(dbg_traces)} " <>
+    "ingress_link=#{pre_dbg_ingress_link}->#{post_dbg_st.hooks.ingress.link.id} " <>
+    "egress_link=#{pre_dbg_egress_link}->#{post_dbg_st.hooks.egress.link.id} " <>
+    "total_cnt=#{pre_dbg_cnt}->#{mid_dbg_cnt}->#{post_dbg_cnt} " <>
+    "drops=#{inspect(post_dbg_st.ringbuf_drops)}"
+)
+
+H.assert!(dbg_st.debug_active == true, "debug_active must be true during debug")
+H.assert!(length(dbg_traces) >= 5, "must receive decoded per-plug debug traces")
+H.assert!(Enum.any?(dbg_traces, &(is_atom(&1.plug) and is_binary(&1.src_ip))), "traces must decode plug and IPs")
+H.assert!(post_dbg_st.debug_active == false, "debug_active must be false after undebug")
+H.assert!(post_dbg_st.hooks.ingress.link.id == pre_dbg_ingress_link, "ingress link_id must remain identical")
+H.assert!(post_dbg_st.hooks.egress.link.id == pre_dbg_egress_link, "egress link_id must remain identical")
+H.assert!(mid_dbg_cnt >= pre_dbg_cnt + 5, "live counter must stay continuous across debug swap")
+H.assert!(post_dbg_cnt >= mid_dbg_cnt + 5, "live counter must stay continuous across undebug swap")
+H.assert!(post_dbg_st.ringbuf_drops["alerts"] == 0, "alerts ringbuf_drops must be 0")
+
+# ---------------------------------------------------------------------------
+# PROOF 17: prog_dump/2 + Refract.Disasm on Live Kernel Bytecode
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 17: Refract.prog_dump/2 + Refract.Disasm ---")
+{:ok, dump} = Refract.prog_dump(gw_srv, :ingress)
+disasm_text = Refract.disasm(dump.xlated)
+disasm_lines = String.split(disasm_text, "\n", trim: true)
+IO.puts("prog_dump: xlated=#{byte_size(dump.xlated)} B jited=#{byte_size(dump.jited)} B disasm_lines=#{length(disasm_lines)}")
+H.assert!(byte_size(dump.xlated) > 0, "xlated bytecode must be non-empty")
+H.assert!(byte_size(dump.jited) > 0, "jited native ARM64 code must be non-empty")
+H.assert!(length(disasm_lines) > 0, "disasm must decode kernel xlated instructions")
+
+:ok = Refract.stop(gw_srv)
+IO.puts("PROOF 12 / 16 / 17: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 13: Dual-Mode Refract.Test Sim vs Kernel BPF_PROG_TEST_RUN Parity
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 13: Refract.Test Dual-Mode Sim vs Kernel Parity ---")
+test_maps = %{bad_cidrs: ["10.99.0.0/16"]}
+
+cases = [
+  {"udp_53_drop", :ingress, Packet.udp(src: "10.98.1.2", dst: "198.51.100.1", dport: 53), :drop},
+  {"tcp_443_pass", :ingress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443), :pass},
+  {"lpm_cidr_hit", :ingress, Packet.tcp(src: "10.99.1.2", dst: "198.51.100.1", dport: 443), :drop},
+  {"lpm_cidr_miss", :ingress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443), :pass},
+  {"invalid_ipv4_short", :ingress, Packet.raw(size: 20, ethertype: 0x0800), :drop},
+  {"invalid_ipv4_ihl", :ingress, Packet.ipv4(ihl: 3), :drop},
+  {"tcx_smtp_drop", :egress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 25), :drop},
+  {"tcx_https_pass", :egress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443), :pass}
+]
+
+Enum.each(cases, fn {label, hook, pkt, expected} ->
+  {:ok, res} = BpfTest.run(LiveVerifyGateway, hook, pkt, mode: :both, maps: test_maps, repeat: 100)
+
+  IO.puts(
+    "  #{label}: sim=#{res.sim.action} kernel=#{res.kernel.action} " <>
+      "parity=#{res.parity} duration_ns=#{res.kernel.duration_ns}"
+  )
+
+  H.assert!(res.parity == true, "#{label}: sim and kernel must agree")
+  H.assert!(res.action == expected, "#{label}: expected #{expected}, got #{res.action}")
+end)
+
+IO.puts("PROOF 13: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 14: Live Refract.Migration Growing HASH Blocklist (64 -> 256)
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 14: Live Refract.Migration (HASH max_entries 64 -> 256) ---")
+
+defmodule LiveMigV1 do
+  use Refract
+
+  counter :mig_cnt
+  blocklist :exact_ips, type: :hash, max_entries: 64
+
+  xdp :ingress do
+    drop ipv4(src_in: :exact_ips), count: :mig_cnt
+    plug Refract.Plugs.CountPackets, map: :mig_cnt
+    default :pass
+  end
+end
+
+defmodule LiveMigV2 do
+  use Refract
+
+  counter :mig_cnt
+  blocklist :exact_ips, type: :hash, max_entries: 256
+
+  xdp :ingress do
+    drop ipv4(src_in: :exact_ips), count: :mig_cnt
+    plug Refract.Plugs.CountPackets, map: :mig_cnt
+    default :pass
+  end
+end
+
+{:ok, mig_srv} = Refract.attach(LiveMigV1, {:xdp, ifname})
+{:ok, mig_st1} = Refract.status(mig_srv)
+{:ok, ip1} = Packet.parse_ipv4("10.10.0.1")
+{:ok, ip2} = Packet.parse_ipv4("10.10.0.2")
+:ok = Server.map_update(mig_srv, "exact_ips", ip1, <<1::little-32>>)
+:ok = Server.map_update(mig_srv, "exact_ips", ip2, <<2::little-32>>)
+H.ping!(peer_ip, 5)
+{:ok, mig_cnt1} = Server.map_lookup_percpu_sum_u64(mig_srv, "mig_cnt", <<0::little-32>>)
+
+{:ok, mig_meta} = Refract.hot_swap(mig_srv, LiveMigV2, migrate: true, reconcile_mode: :overwrite_missing)
+H.ping!(peer_ip, 5)
+{:ok, mig_st2} = Refract.status(mig_srv)
+{:ok, mig_cnt2} = Server.map_lookup_percpu_sum_u64(mig_srv, "mig_cnt", <<0::little-32>>)
+{:ok, v_ip1} = Server.map_lookup(mig_srv, "exact_ips", ip1)
+{:ok, v_ip2} = Server.map_lookup(mig_srv, "exact_ips", ip2)
+:ok = Refract.stop(mig_srv)
+
+IO.puts(
+  "Migration 64->256: link_id=#{mig_st1.link.id}->#{mig_st2.link.id} " <>
+    "max_entries=#{mig_st1.maps["exact_ips"].max_entries}->#{mig_st2.maps["exact_ips"].max_entries} " <>
+    "reused=#{inspect(mig_meta.reused_maps)} migrated=#{inspect(mig_meta.migration.migrated)} " <>
+    "mig_cnt=#{mig_cnt1}->#{mig_cnt2}"
+)
+
+H.assert!(mig_st2.link.id == mig_st1.link.id, "migration hot_swap must keep identical link_id")
+H.assert!(mig_st2.maps["exact_ips"].max_entries == 256, "migrated map must have max_entries=256")
+H.assert!("mig_cnt" in mig_meta.reused_maps, "unchanged mig_cnt must be reused via reuse_fd")
+H.assert!(v_ip1 == <<1::little-32>> and v_ip2 == <<2::little-32>>, "migrated HASH entries must be preserved")
+H.assert!(mig_cnt2 >= mig_cnt1 + 5, "reused counter must remain continuous across migration")
+IO.puts("PROOF 14: PASS")
+
+# ---------------------------------------------------------------------------
+# PROOF 15: Safe XDP Exclusive Guard + TCX Chain Ordering
+# ---------------------------------------------------------------------------
+IO.puts("\n--- PROOF 15: Safe XDP Exclusive Guard + TCX Chain Ordering ---")
+{:ok, xdp_elf1, _} = Compiler.Pure.xdp_return(name: "xdp_guard_1", action: 2)
+{:ok, xdp_elf2, _} = Compiler.Pure.xdp_return(name: "xdp_guard_2", action: 2)
+{:ok, %{object: xobj1}} = Refract.open_mem(xdp_elf1)
+:ok = Refract.load(xobj1)
+{:ok, xlink1} = Link.attach_xdp(xobj1, "xdp_guard_1", ifname, mode: :auto, exclusive: true)
+
+{:ok, %{object: xobj2}} = Refract.open_mem(xdp_elf2)
+:ok = Refract.load(xobj2)
+busy_res = Link.attach_xdp(xobj2, "xdp_guard_2", ifname, mode: :auto, exclusive: true)
+{:ok, xlink1_info} = Link.info(xlink1)
+
+:ok = Refract.close(xobj2)
+:ok = Link.destroy(xlink1)
+:ok = Refract.close(xobj1)
+
+H.assert!(match?({:error, {:xdp_busy, _}}, busy_res), "2nd exclusive XDP attach must return {:error, {:xdp_busy, _}}")
+
+{:ok, tcx_elf_a} = Compiler.C.compile(H.tcx_c_source(), compile_opts)
+{:ok, %{object: tobj1}} = Refract.open_mem(tcx_elf_a)
+:ok = Refract.load(tobj1)
+{:ok, tlink1} = Link.attach_tcx(tobj1, "tcx_pass_ingress", ifname, :ingress, position: :first)
+
+{:ok, %{object: tobj2}} = Refract.open_mem(tcx_elf_a)
+:ok = Refract.load(tobj2)
+{:ok, tlink2} = Link.attach_tcx(tobj2, "tcx_pass_ingress", ifname, :ingress, position: {:after, tlink1})
+
+{:ok, tl1_info} = Link.info(tlink1)
+{:ok, tl2_info} = Link.info(tlink2)
+
+:ok = Link.destroy(tlink2)
+:ok = Link.destroy(tlink1)
+:ok = Refract.close(tobj2)
+:ok = Refract.close(tobj1)
+
+IO.puts(
+  "XDP guard=#{inspect(busy_res)} (link1_id=#{xlink1_info.id} preserved); " <>
+    "TCX chain: first=#{tl1_info.id} after=#{tl2_info.id} (destroyed cleanly)"
+)
+
+H.assert!(tl1_info.type == :tcx and tl2_info.type == :tcx, "chained links must be :tcx")
+H.assert!(tl1_info.id != tl2_info.id, "chained TCX links must have distinct IDs")
+IO.puts("PROOF 15: PASS")
+
+IO.puts("\n=== ALL 17 LIVE PROOFS PASSED ===")

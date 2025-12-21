@@ -4,28 +4,44 @@ Core standalone Mix package for **Refract** with zero `clang` or LLVM dependenci
 
 ## Features
 
-- **Pure-Elixir eBPF Compiler (`Refract.Compiler.Pure`)**: Emits little-endian ELF64 (`EM_BPF`) objects with `.BTF`, `.BTF.ext`, BTF-defined maps (including lock-free `BPF_MAP_TYPE_PERCPU_ARRAY`), and `R_BPF_64_64` relocations on both macOS and Linux.
-- **Managed Atomic Lifecycle (`Refract.Server`)**:
-  - OTP `GenServer` owning RAII `ErlNifResourceType` handles (`refract_object`, `refract_link`, `refract_ringbuf`, `refract_stats`, `refract_memfd`, `refract_pinned_map`).
-  - Transactional `hot_swap/2..3` reuses live map FDs (`bpf_map__reuse_fd`), verifies and loads the replacement object on a dirty IO scheduler, swaps the active kernel `bpf_link` atomically (`bpf_link__update_program`), and rolls back cleanly on verifier rejection.
-  - Optional `/sys/fs/bpf` pinning (`pin_dir`) keeps pinned links and maps live in the kernel across restarts or crashes until `unpin_and_stop/1..2`.
-- **Bounded & Packed Zero-Polling Ring Buffer Streaming (`Refract.RingBuf`)**:
-  - Integrates `ring_buffer__epoll_fd` with BEAM `enif_select` for zero polling threads and zero idle wakeups.
-  - Bounded `consume/2` (`max_events`) and single-binary `consume_packed/2` (`max_events`, `max_bytes`, plus `decode_packed/1` and `fold_packed/3`) yield cooperatively back to the BEAM scheduler when `has_more == true`.
-- **Per-CPU Maps & Kernel Telemetry (`Refract.Map`, `Refract.Telemetry`)**:
-  - Native `PERCPU_ARRAY` / `PERCPU_HASH` lookups (`lookup_percpu/2..3`), in-C `u64` summation (`lookup_percpu_sum_u64/2..3`), uniform/per-CPU updates (`update_percpu/3..5`), and `num_possible_cpus/0`.
-  - `enable_stats: false` by default with live runtime toggling via `Refract.enable_stats/1` and `Refract.disable_stats/1`, plus `prog_info`, `link_info`, `list_*`, and `lookup_batch`.
+- **Unified Multi-Hook DSL & Fused `Refract.Plug` Compiler (`use Refract`)**:
+  - One Elixir module compiles to one multi-program, multi-map little-endian `bpfel` ELF64 object (`xdp`, `tcx`, `trace`) embedded in `.beam` at `mix compile` time on both macOS and Linux.
+  - Built-in compile-time plugs (`DropInvalid`, `Blocklist`, `DropUDP`, `DropTCP`, `PassUDP`, `PassTCP`, `CountPackets`, `CountTracepoint`, `SampleRingBuf`) fuse into a single instruction stream with shared Eth/IPv4/L4 bounds-check deduplication and compile-time 512-byte stack and branch-budget validation.
+  - Every `stream` declaration automatically injects a hidden `"__refract_rb_drops_<stream>"` `PERCPU_ARRAY` counter exposed via `Refract.status/1` (`ringbuf_drops`).
+- **Dual-Mode Testing & Diagnostics (`Refract.Sim`, `Refract.Test`, `Refract.Diagnostics`, `Refract.Disasm`)**:
+  - `Refract.Sim` executes the exact IR natively on macOS and Linux with per-plug traces.
+  - `Refract.Test.run/4` runs `:sim`, real Linux `:kernel` (`BPF_PROG_TEST_RUN`), or `:both` parity verification.
+  - `Refract.Diagnostics` maps Linux kernel verifier instruction offsets back to the originating Elixir plug, file, and line; `Refract.Disasm` decodes ELF or live kernel `prog_dump/2` bytecode.
+- **Schema Codecs & Live Map Migration (`Refract.Schema`, `Refract.Migration`)**:
+  - Zero-padding packed binary codecs with automatic network endianness (`be16`, `be32`, `ipv4`, `ipv6`, `mac`, `lpm_ipv4`) and SHA-256 layout fingerprints.
+  - Transactional hot-swap map migration reusing unchanged maps (`bpf_map__reuse_fd`), migrating resized or evolved maps, and reconciling post-swap deltas.
+- **Managed Atomic Lifecycle & Live Zero-Downtime Debug (`Refract.Server`)**:
+  - Manages single-hook (`attach:`) and multi-hook (`hooks:`) attachments over one shared `Object`, safe XDP `exclusive: true` attachment guards with native-to-generic fallback, TCX chain ordering (`:first`, `:last`, `{:before, link}`, `{:after, link}`), and `/sys/fs/bpf` pinning with zero-drop crash takeover.
+  - `Refract.debug/2` and `Refract.undebug/1` atomically swap a live server into per-plug RingBuf tracing reusing all production maps and swap back to zero-overhead bytecode with zero dropped packets.
+  - `Refract.Probe.capabilities/0` inspects Linux kernel version, BTF, JIT, privileges, and map/program/link support.
 
 ## Module Layout
 
 ```text
-Refract                     Top-level public facade (compile_pure, attach, hot_swap, status, stats)
-|-- Refract.Server          OTP GenServer owning object, link, ringbuf, stats, pins, and hot-swap
-|-- Refract.Map             Map CRUD, per-CPU lookup/sum/update, batch lookup, pin/open_pinned, reuse_fd
-|-- Refract.Link            XDP, TCX, tracepoint attach, update_program, pin/unpin/open_pinned, destroy
-|-- Refract.RingBuf         Bounded/packed enif_select ring buffer open, select, consume, decode/fold
-|-- Refract.Telemetry       Runtime stats guard, prog/link info, and kernel ID listing
-|-- Refract.Compiler.Pure   Zero-clang pure-Elixir eBPF ISA v3 + ELF64 + BTF compiler
+Refract                     Top-level facade (use Refract, attach, hot_swap, debug/undebug, probe, test_run, prog_dump)
+|-- Refract.DSL             Compile-time use Refract macro DSL and AOT ELF embedding
+|-- Refract.IR              Multi-program IR, header fusion analysis, stack & budget safety checks
+|-- Refract.Plug            Fused compile-time plug behaviour and built-in Refract.Plugs.*
+|-- Refract.Compiler.Pure   Zero-clang Elixir eBPF ISA v3 + ELF64 + .BTF + .BTF.ext compiler
+|-- Refract.Schema          Packed binary codecs, network endianness, and map layout fingerprints
+|-- Refract.Migration       Transactional hot-swap map migration planner and executor
+|-- Refract.Sim             Pure-Elixir macOS/Linux IR simulator
+|-- Refract.Test            Dual-mode Sim + Linux BPF_PROG_TEST_RUN harness
+|-- Refract.TestRun         Direct Linux BPF_PROG_TEST_RUN wrapper
+|-- Refract.Packet          Ethernet/IPv4/UDP/TCP packet builders, CIDR/LPM keys, event codecs
+|-- Refract.Probe           Kernel version, BTF/JIT, privilege, and feature probing
+|-- Refract.Diagnostics     Source-mapped Linux verifier error formatter
+|-- Refract.Disasm          eBPF ISA v3 disassembler
+|-- Refract.Server          OTP GenServer for multi-hook lifecycle, ringbuf, migration, and live debug
+|-- Refract.Map             Map CRUD, per-CPU lookup/sum/update, LPM CIDR helpers, dump/fill_ratio, pinning
+|-- Refract.Link            Safe XDP/TCX/tracepoint attach, chain ordering, update_program, pinning
+|-- Refract.RingBuf         Bounded/packed enif_select ring buffer consumer and decoder
+|-- Refract.Telemetry       Runtime stats toggle, prog_info, prog_dump, and kernel ID listing
 `-- Refract.Native          Private NIF bindings to priv/refract_nif.so (c_src/refract_nif.c)
 ```
 
@@ -36,18 +52,36 @@ Refract                     Top-level public facade (compile_pure, attach, hot_s
 ## Quick Usage
 
 ```elixir
-{:ok, elf, _compile_us} =
-  Refract.Compiler.Pure.xdp_packet_counter(name: "pure_xdp_cnt", map_name: "pkt_cnt")
+defmodule MyEdge.Gateway do
+  use Refract
 
-{:ok, srv} = Refract.attach(elf, {:xdp, "veth0"}, program: "pure_xdp_cnt")
-{:ok, <<packets::little-64>>} = Refract.Server.map_lookup(srv, "pkt_cnt", <<0::little-32>>)
+  counter   :blocked_dns
+  blocklist :bad_cidrs, type: :lpm_ipv4, max_entries: 1024
+  stream    :alerts, ringbuf_kb: 256
+
+  xdp :ingress do
+    plug Refract.Plugs.DropInvalid
+    drop ipv4(src_in: :bad_cidrs), count: :blocked_dns
+    drop udp(dport: 53), count: :blocked_dns, emit: :alerts
+    pass tcp(dport: 443)
+    default :pass
+  end
+
+  tcx :egress, direction: :egress do
+    drop tcp(dport: 25)
+    default :pass
+  end
+end
+
+# Works on both macOS (:sim) and Linux (:both with BPF_PROG_TEST_RUN)
+{:ok, res} = Refract.Test.run(MyEdge.Gateway, :ingress, Refract.Packet.udp(dport: 53))
 ```
 
 ## Requirements
 
 - Elixir >= 1.17, Erlang/OTP >= 27
 - On Linux (to build `priv/refract_nif.so` and run against the kernel): kernel >= 5.10 (6.6+ for TCX), `libbpf` >= 1.4 (`libbpf-dev`), `libelf-dev`, `zlib1g-dev`, C11 compiler (`cc`)
-- On macOS: `mix compile` and `mix test` skip the Linux NIF build automatically and run the pure-Elixir compiler and unit tests natively.
+- On macOS: `mix compile` and `mix test` skip the Linux NIF build automatically and run the pure-Elixir compiler, simulator, and unit tests natively.
 
 ## Building and Testing
 

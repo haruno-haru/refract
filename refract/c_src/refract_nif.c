@@ -3465,10 +3465,31 @@ static int kernel_ver_at_least(
     return (maj > req_maj) || (maj == req_maj && min >= req_min);
 }
 
+static int probe_bpf_jit_via_prog(void) {
+    struct bpf_insn insns[2] = {
+        {.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .src_reg = 0, .off = 0, .imm = 0},
+        {.code = BPF_JMP | BPF_EXIT, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0},
+    };
+    int fd = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, 2, NULL);
+    if (fd < 0) {
+        return 0;
+    }
+    struct bpf_prog_info info;
+    memset(&info, 0, sizeof(info));
+    __u32 info_len = sizeof(info);
+    int enabled = 0;
+    if (bpf_prog_get_info_by_fd(fd, &info, &info_len) == 0 && info.jited_prog_len > 0) {
+        enabled = 1;
+    }
+    close(fd);
+    return enabled;
+}
+
 static int read_bpf_jit_enable(void) {
     FILE *fp = fopen("/proc/sys/net/core/bpf_jit_enable", "r");
     if (fp == NULL) {
-        return 0;
+        /* /proc/sys/net/core/bpf_jit_enable is init_net-only; probe live JIT in non-init netns */
+        return probe_bpf_jit_via_prog();
     }
     char buf[32];
     int enabled = 0;
