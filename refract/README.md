@@ -1,5 +1,7 @@
 # Refract (`:refract`)
 
+[![Hex.pm](https://img.shields.io/hexpm/v/refract.svg?style=flat&color=blue)](https://hex.pm/packages/refract)
+
 Core standalone Mix package for **Refract** with zero `clang` or LLVM dependencies.
 
 ## Features

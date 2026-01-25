@@ -1,5 +1,8 @@
 # Refract
 
+[![Hex.pm](https://img.shields.io/hexpm/v/refract.svg?style=flat&color=blue&label=refract)](https://hex.pm/packages/refract)
+[![Hex.pm](https://img.shields.io/hexpm/v/refract_c.svg?style=flat&color=blue&label=refract_c)](https://hex.pm/packages/refract_c)
+
 **Refract** is an Elixir/BEAM eBPF compiler, fused `Plug` pipeline DSL, and managed runtime monorepo organized as independent, additive Mix packages:
 
 | Package | Path | Description |

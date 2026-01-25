@@ -1,5 +1,7 @@
 # Refract C Compiler (`:refract_c`)
 
+[![Hex.pm](https://img.shields.io/hexpm/v/refract_c.svg?style=flat&color=blue)](https://hex.pm/packages/refract_c)
+
 Optional companion Mix package providing live in-memory C CO-RE eBPF compilation (`Refract.Compiler.C` and `RefractC`) for [`:refract`](../refract/README.md).
 
 ## Features
