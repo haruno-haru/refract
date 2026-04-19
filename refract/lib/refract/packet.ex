@@ -162,6 +162,56 @@ defmodule Refract.Packet do
   end
 
   @doc """
+  Strips a leading 14-byte IPv4/IPv6 Ethernet header from a frame so it can be
+  inspected directly as an L3 packet (as seen by `cgroup_skb` hooks).
+
+  Returns `bin` unchanged when it is already a raw L3 IPv4/IPv6 packet or does
+  not carry an Ethernet IPv4 (`0x0800`) / IPv6 (`0x86DD`) header.
+  """
+  def strip_ethernet(bin) when is_binary(bin) do
+    if ethernet_ip_frame?(bin) do
+      <<_eth::binary-size(14), l3::binary>> = bin
+      l3
+    else
+      bin
+    end
+  end
+
+  @doc """
+  Ensures an IPv4/IPv6 packet carries a leading 14-byte Ethernet header (used
+  when feeding raw L3 packets into Linux `BPF_PROG_TEST_RUN` for `cgroup_skb`,
+  where the kernel calls `eth_type_trans` to strip 14 bytes before entering
+  the `cgroup_skb` program).
+  """
+  def ensure_ethernet(bin) when is_binary(bin) do
+    if ethernet_ip_frame?(bin) do
+      bin
+    else
+      ethertype =
+        case bin do
+          <<ver_ihl::8, _::binary>> when (ver_ihl >>> 4) == 6 -> 0x86DD
+          _ -> @ethertype_ipv4
+        end
+
+      <<@default_dst_mac::binary, @default_src_mac::binary, ethertype::big-16, bin::binary>>
+    end
+  end
+
+  defp ethernet_ip_frame?(
+         <<first_byte::8, _::8, ip_total_len::big-16, _::binary-size(8), ethertype::big-16,
+           _rest::binary>> = bin
+       )
+       when ethertype in [0x0800, 0x86DD] do
+    ver0 = first_byte >>> 4
+    ihl0 = first_byte &&& 0x0F
+    looks_like_raw_ipv4 = ver0 == 4 and ihl0 >= 5 and ip_total_len == byte_size(bin)
+    looks_like_raw_ipv6 = ver0 == 6 and byte_size(bin) >= 40
+    not (looks_like_raw_ipv4 or looks_like_raw_ipv6)
+  end
+
+  defp ethernet_ip_frame?(_), do: false
+
+  @doc """
   Parses an IPv4 address from a dotted string, 4-tuple, 4-byte binary, or
   unsigned 32-bit integer into a 4-byte network-order binary.
   """

@@ -11,7 +11,8 @@
 
 Pure core Elixir runtime and compiler with zero `clang` or LLVM dependencies:
 
-- **Unified Multi-Hook DSL & Fused `Refract.Plug` Compiler**: Write `use Refract` modules with `xdp`, `tcx`, and `trace` hooks sharing maps in one ELF64 + BTF binary, AOT-embedded into `.beam` on both macOS and Linux.
+- **Unified Multi-Hook DSL & Fused `Refract.Plug` Compiler**: Write `use Refract` modules with `xdp`, `tcx`, `cgroup` (`cgroup_skb/ingress`, `cgroup_skb/egress`), and `trace` hooks (plus `scope ports:` blocks and tracepoint `pids:` filtering) sharing maps in one ELF64 + BTF binary, AOT-embedded into `.beam` on both macOS and Linux.
+- **Policy-vs-Target Separation & OTP Supervision**: Policy modules are pure compiled blueprints with generated `child_spec/1` and `start_link/1`. Attach to NICs, Linux cgroup v2 apps (`{:cgroup, path}`, `{:systemd, unit}`, `{:pid, os_pid}`), lists of targets (`Refract.attach/1,2,3`), or standard OTP `Supervisor` trees; `Refract.detach/1` or process exit automatically detaches every unpinned kernel link.
 - **Zero-Polling Runtime & Atomic Hot-Swap**: C11 `libbpf` NIF supporting `BPF_LINK_UPDATE` atomic program replacement, `/sys/fs/bpf` pinning with zero-drop crash takeover, bounded/packed `enif_select` ring buffers, and `LPM_TRIE` / `LRU_HASH` / `PERCPU` maps.
 - **Packed Schemas & Live Map Migration**: Zero-padding binary codecs with automatic network byte-order handling (`Refract.Schema`) and transactional hot-swap map migration (`Refract.Migration`).
 - **Dual-Mode Testing & Live Zero-Downtime Debug**: Step-by-step IR simulation on macOS and Linux (`Refract.Sim`), real Linux `BPF_PROG_TEST_RUN` parity checks (`Refract.Test`), source-mapped verifier diagnostics (`Refract.Diagnostics`), and live `Refract.debug/2` / `Refract.undebug/1` tracing.
@@ -47,10 +48,22 @@ defmodule MyEdge.Gateway do
     drop tcp(dport: 25)
     default :pass
   end
+
+  cgroup :app_egress, direction: :egress do
+    scope ports: [80, 443] do
+      drop ipv4(dst_in: :bad_cidrs), count: :blocked_dns
+    end
+
+    default :pass
+  end
 end
 
 # Runs natively on macOS (:sim) or Linux (:both with BPF_PROG_TEST_RUN)
 {:ok, res} = Refract.Test.run(MyEdge.Gateway, :ingress, Refract.Packet.udp(dport: 53))
+
+# On Linux, attach to NICs, cgroups/systemd services, or OTP supervisors, then auto-detach
+{:ok, sup} = Refract.attach([{MyEdge.Gateway, targets: [app_egress: {:systemd, "app.service"}]}])
+:ok = Refract.detach(sup)
 ```
 
 ## Building and Testing

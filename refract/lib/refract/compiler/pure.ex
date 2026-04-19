@@ -104,6 +104,7 @@ defmodule Refract.Compiler.Pure do
     map_update_elem: 2,
     map_delete_elem: 3,
     ktime_get_ns: 5,
+    get_current_pid_tgid: 14,
     ringbuf_reserve: 131,
     ringbuf_submit: 132,
     ringbuf_discard: 133
@@ -342,14 +343,37 @@ defmodule Refract.Compiler.Pure do
     {all_insns, st.next_sampler_slot}
   end
 
-  defp lower_prologue(%{prog: %Program{hook: {:tracepoint, _}}, ctx: ctx} = st) do
+  defp lower_prologue(%{prog: %Program{hook: {:tracepoint, _}} = prog, ctx: ctx} = st) do
     src_tag = {:src, %{plug: nil, plug_id: 0, op: :prologue, file: nil, line: nil, desc: "tracepoint prologue"}}
+
+    {pid_filter_insns, st} =
+      if IR.pid_filter_enabled?(prog) do
+        {pid_ok_lbl, st} = fresh_label(st, :pid_filter_ok)
+
+        insns = [
+          {:call, :get_current_pid_tgid},
+          {:rsh64, :r0, 32},
+          {:stx_mem, :w, :r10, :r0, -4},
+          {:mov64, :r2, :r10},
+          {:add64, :r2, -4},
+          {:ld_map_fd, :r1, IR.pid_filter_map_name()},
+          {:call, :map_lookup_elem},
+          {:jne64, :r0, 0, pid_ok_lbl},
+          {:mov32, :r0, 0},
+          :exit,
+          {:label, pid_ok_lbl}
+        ]
+
+        {insns, st}
+      else
+        {[], st}
+      end
 
     if ctx.debug_trace do
       {sample_insns, st} = lower_debug_sample_init(st)
-      {[src_tag, {:mov64, :r6, :r1}, {:mov64, :r9, 0} | sample_insns], st}
+      {[src_tag, {:mov64, :r6, :r1}] ++ pid_filter_insns ++ [{:mov64, :r9, 0} | sample_insns], st}
     else
-      {[src_tag, {:mov64, :r6, :r1}], st}
+      {[src_tag, {:mov64, :r6, :r1}] ++ pid_filter_insns, st}
     end
   end
 
@@ -424,6 +448,9 @@ defmodule Refract.Compiler.Pure do
 
   defp lower_fused_parser(%{hdrs: %{max_level: :none}} = st), do: {[], st}
 
+  defp lower_fused_parser(%{prog: %Program{hook: {:cgroup_skb, _}}, hdrs: %{max_level: :eth}} = st),
+    do: {[], st}
+
   defp lower_fused_parser(%{hdrs: %{max_level: :eth}} = st) do
     {done_lbl, st} = fresh_label(st, :parse_done)
 
@@ -436,6 +463,85 @@ defmodule Refract.Compiler.Pure do
     ]
 
     {insns, st}
+  end
+
+  defp lower_fused_parser(%{prog: %Program{hook: {:cgroup_skb, _}}, hdrs: hdrs} = st)
+       when hdrs.max_level in [:ipv4, :l4] do
+    {done_lbl, st} = fresh_label(st, :parse_done)
+    {invalid_lbl, st} = fresh_label(st, :parse_ipv4_invalid)
+
+    # cgroup_skb skb->data points directly to L3 IP header (no 14-byte Ethernet header).
+    # Pass IPv6 (version == 6) untouched without marking @flag_ipv4_invalid.
+    ipv4_checks = [
+      {:mov64, :r1, :r7},
+      {:add64, :r1, 1},
+      {:jgt64, :r1, :r8, invalid_lbl},
+      {:ldx_mem, :b, :r3, :r7, 0},
+      {:mov64, :r1, :r3},
+      {:rsh64, :r1, 4},
+      {:jeq64, :r1, 6, done_lbl},
+      {:jne64, :r1, 4, invalid_lbl},
+      {:mov64, :r1, :r7},
+      {:add64, :r1, 20},
+      {:jgt64, :r1, :r8, invalid_lbl},
+      {:and64, :r3, 0x0F},
+      {:jlt64, :r3, 5, invalid_lbl}
+    ]
+
+    cache_ips =
+      if hdrs.needs_header_cache do
+        [
+          {:ldx_mem, :w, :r1, :r7, 12},
+          {:stx_mem, :w, :r10, :r1, @slot_ipv4_src},
+          {:ldx_mem, :w, :r1, :r7, 16},
+          {:stx_mem, :w, :r10, :r1, @slot_ipv4_dst}
+        ]
+      else
+        []
+      end
+
+    proto_and_flag = [
+      {:ldx_mem, :b, :r4, :r7, 9},
+      {:mov64, :r1, :r4},
+      {:lsh64, :r1, 8},
+      {:or64, :r9, :r1},
+      {:or64, :r9, @flag_ipv4_ok}
+    ]
+
+    {l4_insns, st} =
+      if hdrs.max_level == :l4 do
+        {l4_lbl, st} = fresh_label(st, :parse_l4)
+
+        insns = [
+          {:jeq64, :r4, 17, l4_lbl},
+          {:jne64, :r4, 6, done_lbl},
+          {:label, l4_lbl},
+          {:lsh64, :r3, 2},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, :r3},
+          {:mov64, :r2, :r1},
+          {:add64, :r2, 4},
+          {:jgt64, :r2, :r8, done_lbl},
+          {:ldx_mem, :h, :r2, :r1, 0},
+          {:stx_mem, :h, :r10, :r2, @slot_l4_sport},
+          {:ldx_mem, :h, :r2, :r1, 2},
+          {:stx_mem, :h, :r10, :r2, @slot_l4_dport},
+          {:or64, :r9, @flag_l4_ok}
+        ]
+
+        {insns, st}
+      else
+        {[], st}
+      end
+
+    tail = [
+      {:ja, done_lbl},
+      {:label, invalid_lbl},
+      {:or64, :r9, @flag_ipv4_invalid},
+      {:label, done_lbl}
+    ]
+
+    {ipv4_checks ++ cache_ips ++ proto_and_flag ++ l4_insns ++ tail, st}
   end
 
   defp lower_fused_parser(%{hdrs: hdrs} = st) when hdrs.max_level in [:ipv4, :l4] do
@@ -523,22 +629,81 @@ defmodule Refract.Compiler.Pure do
     {hit_side_effects, st} = emit_match_side_effects(op, args, :drop, st)
     {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
 
+    eth_check =
+      if match?({:cgroup_skb, _}, st.prog.hook) do
+        []
+      else
+        [
+          {:mov64, :r1, :r9},
+          {:and64, :r1, @flag_eth_ok},
+          {:jeq64, :r1, 0, hit_lbl}
+        ]
+      end
+
     insns =
-      [
-        src_marker(op),
-        {:mov64, :r1, :r9},
-        {:and64, :r1, @flag_eth_ok},
-        {:jeq64, :r1, 0, hit_lbl},
-        {:mov64, :r1, :r9},
-        {:and64, :r1, @flag_ipv4_invalid},
-        {:jeq64, :r1, 0, cont_lbl},
-        {:label, hit_lbl}
-      ] ++
+      [src_marker(op)] ++
+        eth_check ++
+        [
+          {:mov64, :r1, :r9},
+          {:and64, :r1, @flag_ipv4_invalid},
+          {:jeq64, :r1, 0, cont_lbl},
+          {:label, hit_lbl}
+        ] ++
         hit_side_effects ++
         emit_return(st.prog.hook, :drop) ++
         [{:label, cont_lbl}] ++
         cont_dbg
 
+    {insns, st}
+  end
+
+  defp lower_op(%Op{op: :scope, args: args} = op, st) do
+    proto = Map.get(args, :proto, :any)
+    match_dir = Map.get(args, :match, :dport)
+    ports = Map.get(args, :ports)
+    inner_ops = Map.get(args, :ops, [])
+
+    {skip_lbl, st} = fresh_label(st, :scope_skip)
+
+    l4_guard = [
+      src_marker(op),
+      {:mov64, :r1, :r9},
+      {:and64, :r1, @flag_l4_ok},
+      {:jeq64, :r1, 0, skip_lbl}
+    ]
+
+    proto_guard =
+      case proto do
+        :any ->
+          []
+
+        :tcp ->
+          [
+            {:mov64, :r1, :r9},
+            {:rsh64, :r1, 8},
+            {:and64, :r1, 0xFF},
+            {:jne64, :r1, 6, skip_lbl}
+          ]
+
+        :udp ->
+          [
+            {:mov64, :r1, :r9},
+            {:rsh64, :r1, 8},
+            {:and64, :r1, 0xFF},
+            {:jne64, :r1, 17, skip_lbl}
+          ]
+      end
+
+    {port_guard, st} = emit_scope_port_guard(ports, match_dir, skip_lbl, st)
+
+    {inner_chunks, st} =
+      Enum.reduce(inner_ops, {[], st}, fn %Op{} = inner_op, {chunks, st_acc} ->
+        {insns, st_next} = lower_op(inner_op, st_acc)
+        {[insns | chunks], st_next}
+      end)
+
+    inner_flat = inner_chunks |> Enum.reverse() |> List.flatten()
+    insns = l4_guard ++ proto_guard ++ port_guard ++ inner_flat ++ [{:label, skip_lbl}]
     {insns, st}
   end
 
@@ -690,6 +855,44 @@ defmodule Refract.Compiler.Pure do
     action = Map.fetch!(args, :action)
     {dbg, st} = maybe_emit_debug_trace(op, action, st)
     {[src_marker(op)] ++ dbg ++ emit_return(st.prog.hook, action), st}
+  end
+
+  defp emit_scope_port_guard(nil, _match_dir, _skip_lbl, st), do: {[], st}
+
+  defp emit_scope_port_guard(ports, match_dir, skip_lbl, st)
+       when match_dir in [:dport, :sport] do
+    slot = if match_dir == :sport, do: @slot_l4_sport, else: @slot_l4_dport
+
+    case ports do
+      [single_port] ->
+        {[
+           {:ldx_mem, :h, :r1, :r10, slot},
+           {:jne64, :r1, htons(single_port), skip_lbl}
+         ], st}
+
+      many_ports ->
+        {enter_lbl, st} = fresh_label(st, :scope_enter)
+
+        checks =
+          [{:ldx_mem, :h, :r1, :r10, slot}] ++
+            Enum.map(many_ports, fn p -> {:jeq64, :r1, htons(p), enter_lbl} end) ++
+            [{:ja, skip_lbl}, {:label, enter_lbl}]
+
+        {checks, st}
+    end
+  end
+
+  defp emit_scope_port_guard(ports, :either, skip_lbl, st) do
+    {enter_lbl, st} = fresh_label(st, :scope_enter)
+
+    checks =
+      [{:ldx_mem, :h, :r1, :r10, @slot_l4_dport}] ++
+        Enum.map(ports, fn p -> {:jeq64, :r1, htons(p), enter_lbl} end) ++
+        [{:ldx_mem, :h, :r1, :r10, @slot_l4_sport}] ++
+        Enum.map(ports, fn p -> {:jeq64, :r1, htons(p), enter_lbl} end) ++
+        [{:ja, skip_lbl}, {:label, enter_lbl}]
+
+    {checks, st}
   end
 
   defp lower_epilogue(%{prog: %Program{ops: ops} = prog} = st) do
@@ -922,9 +1125,12 @@ defmodule Refract.Compiler.Pure do
   defp hook_return_code({:tcx, _}, :pass), do: 0
   defp hook_return_code({:tcx, _}, :drop), do: 2
   defp hook_return_code({:tcx, _}, :redirect), do: 7
+  defp hook_return_code({:cgroup_skb, _}, :drop), do: 0
+  defp hook_return_code({:cgroup_skb, _}, :pass), do: 1
 
   defp ctx_offsets(:xdp), do: {@xdp_data_off, @xdp_data_end_off}
   defp ctx_offsets({:tcx, _}), do: {@skb_data_off, @skb_data_end_off}
+  defp ctx_offsets({:cgroup_skb, _}), do: {@skb_data_off, @skb_data_end_off}
 
   defp htons(val) when is_integer(val) do
     ((val &&& 0xFF) <<< 8) ||| ((val >>> 8) &&& 0xFF)

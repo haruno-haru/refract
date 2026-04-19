@@ -130,9 +130,11 @@ static ERL_NIF_TERM am_lpm_trie;
 static ERL_NIF_TERM am_ringbuf;
 static ERL_NIF_TERM am_xdp;
 static ERL_NIF_TERM am_sched_cls;
+static ERL_NIF_TERM am_cgroup_skb;
 static ERL_NIF_TERM am_tracepoint;
 static ERL_NIF_TERM am_xdp_link;
 static ERL_NIF_TERM am_tcx;
+static ERL_NIF_TERM am_cgroup_link;
 static ERL_NIF_TERM am_link_update;
 static ERL_NIF_TERM am_lookup_batch;
 static ERL_NIF_TERM am_enable_stats;
@@ -323,6 +325,7 @@ static ERL_NIF_TERM errno_to_atom(ErlNifEnv *env, int err) {
         case EBUSY: return enif_make_atom(env, "ebusy");
         case EEXIST: return enif_make_atom(env, "eexist");
         case ENODEV: return enif_make_atom(env, "enodev");
+        case ENOTDIR: return enif_make_atom(env, "enotdir");
         case EINVAL: return enif_make_atom(env, "einval");
         case ENOSPC: return enif_make_atom(env, "enospc");
         case EOPNOTSUPP: return enif_make_atom(env, "eopnotsupp");
@@ -1325,6 +1328,49 @@ static ERL_NIF_TERM nif_attach_tracepoint(ErlNifEnv *env, int argc, const ERL_NI
     errno = 0;
     struct bpf_link *link = bpf_program__attach_tracepoint(prog, category, tp_name);
     int saved_errno = errno;
+    enif_mutex_unlock(res->lock);
+
+    return wrap_link(env, link, saved_errno);
+}
+
+static ERL_NIF_TERM nif_attach_cgroup(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ObjectRes *res = NULL;
+    char prog_name[128];
+    char cgroup_path[PATH_MAX];
+    if (argc != 3 ||
+        !enif_get_resource(env, argv[0], object_res_type, (void **)&res) ||
+        !inspect_cstr_binary(env, argv[1], prog_name, sizeof(prog_name)) ||
+        !inspect_cstr_binary(env, argv[2], cgroup_path, sizeof(cgroup_path)) ||
+        cgroup_path[0] == '\0') {
+        return enif_make_badarg(env);
+    }
+
+    int cgroup_fd = open(cgroup_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cgroup_fd < 0) {
+        return make_errno_error(env, errno);
+    }
+
+    enif_mutex_lock(res->lock);
+    if (res->closed || res->obj == NULL) {
+        enif_mutex_unlock(res->lock);
+        close(cgroup_fd);
+        return make_error(env, am_closed);
+    }
+    if (!res->loaded) {
+        enif_mutex_unlock(res->lock);
+        close(cgroup_fd);
+        return make_error(env, am_not_loaded);
+    }
+    struct bpf_program *prog = bpf_object__find_program_by_name(res->obj, prog_name);
+    if (prog == NULL) {
+        enif_mutex_unlock(res->lock);
+        close(cgroup_fd);
+        return make_error(env, am_not_found);
+    }
+    errno = 0;
+    struct bpf_link *link = bpf_program__attach_cgroup(prog, cgroup_fd);
+    int saved_errno = errno;
+    close(cgroup_fd);
     enif_mutex_unlock(res->lock);
 
     return wrap_link(env, link, saved_errno);
@@ -3648,6 +3694,10 @@ static ERL_NIF_TERM nif_probe_capabilities(ErlNifEnv *env, int argc, const ERL_N
         probe_prog_supported(BPF_PROG_TYPE_SCHED_CLS, kmaj, kmin, 4, 1) ? am_true : am_false,
         &progs_feat);
     enif_make_map_put(
+        env, progs_feat, am_cgroup_skb,
+        probe_prog_supported(BPF_PROG_TYPE_CGROUP_SKB, kmaj, kmin, 4, 10) ? am_true : am_false,
+        &progs_feat);
+    enif_make_map_put(
         env, progs_feat, am_tracepoint,
         probe_prog_supported(BPF_PROG_TYPE_TRACEPOINT, kmaj, kmin, 4, 7) ? am_true : am_false,
         &progs_feat);
@@ -3659,6 +3709,9 @@ static ERL_NIF_TERM nif_probe_capabilities(ErlNifEnv *env, int argc, const ERL_N
     enif_make_map_put(
         env, links_feat, am_tcx,
         kernel_ver_at_least(kmaj, kmin, 6, 6) ? am_true : am_false, &links_feat);
+    enif_make_map_put(
+        env, links_feat, am_cgroup_link,
+        kernel_ver_at_least(kmaj, kmin, 5, 7) ? am_true : am_false, &links_feat);
     enif_make_map_put(
         env, links_feat, am_link_update,
         kernel_ver_at_least(kmaj, kmin, 5, 7) ? am_true : am_false, &links_feat);
@@ -3784,9 +3837,11 @@ static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     am_ringbuf = enif_make_atom(env, "ringbuf");
     am_xdp = enif_make_atom(env, "xdp");
     am_sched_cls = enif_make_atom(env, "sched_cls");
+    am_cgroup_skb = enif_make_atom(env, "cgroup_skb");
     am_tracepoint = enif_make_atom(env, "tracepoint");
     am_xdp_link = enif_make_atom(env, "xdp_link");
     am_tcx = enif_make_atom(env, "tcx");
+    am_cgroup_link = enif_make_atom(env, "cgroup_link");
     am_link_update = enif_make_atom(env, "link_update");
     am_lookup_batch = enif_make_atom(env, "lookup_batch");
     am_enable_stats = enif_make_atom(env, "enable_stats");
@@ -3846,6 +3901,7 @@ static ErlNifFunc nif_funcs[] = {
     {"attach_tcx", 4, nif_attach_tcx, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"attach_tcx_opts", 6, nif_attach_tcx_opts, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"attach_tracepoint", 4, nif_attach_tracepoint, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"attach_cgroup", 3, nif_attach_cgroup, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"link_update_program", 3, nif_link_update_program, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"link_destroy", 1, nif_link_destroy, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"link_pin", 2, nif_link_pin, ERL_NIF_DIRTY_JOB_IO_BOUND},

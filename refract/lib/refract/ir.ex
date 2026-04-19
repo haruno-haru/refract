@@ -28,6 +28,7 @@ defmodule Refract.IR do
   @bpf_f_no_prealloc 1
   @debug_ringbuf_name "__refract_debug_rb"
   @sample_counter_name "__refract_sample_cnt"
+  @pid_filter_map_name "__refract_pid_filter"
 
   @map_type_ids %{
     hash: 1,
@@ -41,6 +42,7 @@ defmodule Refract.IR do
 
   @xdp_actions [:aborted, :drop, :pass, :tx, :redirect]
   @tcx_actions [:pass, :drop, :next, :redirect]
+  @cgroup_skb_actions [:pass, :drop]
 
   defmodule MapDef do
     @moduledoc """
@@ -93,6 +95,7 @@ defmodule Refract.IR do
             | :count_packets
             | :count_tracepoint
             | :emit_ringbuf
+            | :scope
             | :alloc_stack
             | :return
 
@@ -124,7 +127,11 @@ defmodule Refract.IR do
     Typed eBPF program entry inside `%Refract.IR.Module{}`.
     """
 
-    @type hook :: :xdp | {:tcx, :ingress | :egress} | {:tracepoint, String.t()}
+    @type hook ::
+            :xdp
+            | {:tcx, :ingress | :egress}
+            | {:cgroup_skb, :ingress | :egress}
+            | {:tracepoint, String.t()}
 
     @type t :: %__MODULE__{
             name: atom(),
@@ -217,6 +224,76 @@ defmodule Refract.IR do
   Returns the canonical hidden per-CPU sampling sequence counter map name.
   """
   def sample_counter_name, do: @sample_counter_name
+
+  @doc """
+  Returns the canonical hidden tracepoint OS PID filter `HASH` map name.
+  """
+  def pid_filter_map_name, do: @pid_filter_map_name
+
+  @doc """
+  Constructs the hidden `HASH` map definition (`4B u32 PID -> 4B u32`) used to
+  filter tracepoint invocations to selected OS PIDs.
+  """
+  def pid_filter_map(opts \\ []) when is_list(opts) do
+    %MapDef{
+      id: String.to_atom(@pid_filter_map_name),
+      name: @pid_filter_map_name,
+      kind: :hash,
+      key_size: 4,
+      value_size: 4,
+      max_entries: Keyword.get(opts, :max_entries, 1024),
+      key_type: :u32,
+      value_type: :u32,
+      map_flags: 0,
+      hidden: true,
+      meta: %{pid_filter: true}
+    }
+  end
+
+  @doc """
+  Returns `true` when `program` has tracepoint PID filtering enabled.
+  """
+  def pid_filter_enabled?(%Program{hook: {:tracepoint, _}, meta: meta}) when is_map(meta) do
+    Map.get(meta, :filter_pids, false) == true or
+      (is_list(Map.get(meta, :pids)) and meta.pids != [])
+  end
+
+  def pid_filter_enabled?(_), do: false
+
+  @doc """
+  Returns a copy of `ir` with tracepoint PID filtering enabled on all
+  tracepoint programs, injecting the hidden `"__refract_pid_filter"` `HASH` map.
+  """
+  def with_pid_filter(%Module{} = ir, opts \\ []) when is_list(opts) do
+    pids = Keyword.get(opts, :pids)
+
+    programs =
+      Enum.map(ir.programs, fn
+        %Program{hook: {:tracepoint, _}} = prog ->
+          meta = Map.put(prog.meta || %{}, :filter_pids, true)
+          meta = if is_list(pids), do: Map.put(meta, :pids, pids), else: meta
+          %{prog | meta: meta}
+
+        other ->
+          other
+      end)
+
+    normalize(%{ir | programs: programs})
+  end
+
+  @doc """
+  Flattens a list of IR ops including nested `:scope` inner ops.
+  """
+  def flatten_ops(ops) when is_list(ops) do
+    Enum.flat_map(ops, fn
+      %Op{op: :scope, args: args} = op ->
+        inner = Map.get(args, :ops, [])
+        if is_list(inner), do: [op | flatten_ops(inner)], else: [op]
+
+      %Op{} = op ->
+        [op]
+    end)
+  end
 
   @doc """
   Constructs a `%Refract.IR.MapDef{}` for a counter map (`:percpu_array` by
@@ -314,6 +391,8 @@ defmodule Refract.IR do
   def section_for_hook(:xdp), do: "xdp"
   def section_for_hook({:tcx, :ingress}), do: "tcx/ingress"
   def section_for_hook({:tcx, :egress}), do: "tcx/egress"
+  def section_for_hook({:cgroup_skb, :ingress}), do: "cgroup_skb/ingress"
+  def section_for_hook({:cgroup_skb, :egress}), do: "cgroup_skb/egress"
   def section_for_hook({:tracepoint, target}) when is_binary(target), do: "tracepoint/" <> target
 
   @doc """
@@ -321,6 +400,7 @@ defmodule Refract.IR do
   """
   def default_c_name(:xdp, name), do: "xdp_" <> to_string(name)
   def default_c_name({:tcx, _dir}, name), do: "tcx_" <> to_string(name)
+  def default_c_name({:cgroup_skb, _dir}, name), do: "cgroup_" <> to_string(name)
   def default_c_name({:tracepoint, _target}, name), do: "tp_" <> to_string(name)
 
   @doc """
@@ -345,6 +425,13 @@ defmodule Refract.IR do
     maps =
       if sampler_count > 0 do
         ensure_sample_counter_map(maps, sampler_count)
+      else
+        maps
+      end
+
+    maps =
+      if Enum.any?(programs, &pid_filter_enabled?/1) do
+        ensure_pid_filter_map(maps)
       else
         maps
       end
@@ -404,9 +491,10 @@ defmodule Refract.IR do
 
   def analyze_headers(%Program{} = prog, opts) do
     debug_trace = Keyword.get(opts, :debug_trace, false)
+    is_l3? = match?({:cgroup_skb, _}, prog.hook)
 
     acc0 = %{
-      eth: debug_trace,
+      eth: debug_trace and not is_l3?,
       ipv4: debug_trace,
       udp: debug_trace,
       tcp: debug_trace,
@@ -414,48 +502,7 @@ defmodule Refract.IR do
       needs_header_cache: debug_trace
     }
 
-    acc =
-      Enum.reduce(prog.ops, acc0, fn %Op{op: op, args: args}, acc ->
-        acc =
-          if Map.get(args, :emit) != nil do
-            %{acc | eth: true, ipv4: true, udp: true, tcp: true, needs_header_cache: true}
-          else
-            acc
-          end
-
-        case op do
-          :drop_invalid ->
-            %{acc | eth: true, ipv4: true}
-
-          :blocklist_lookup ->
-            %{acc | eth: true, ipv4: true, needs_header_cache: true}
-
-          :match_l4_port ->
-            proto = Map.get(args, :proto)
-
-            %{
-              acc
-              | eth: true,
-                ipv4: true,
-                udp: acc.udp or proto == :udp,
-                tcp: acc.tcp or proto == :tcp,
-                needs_header_cache: true
-            }
-
-          :emit_ringbuf ->
-            %{acc | eth: true, ipv4: true, udp: true, tcp: true, needs_header_cache: true}
-
-          :count_packets ->
-            if Map.get(args, :bytes, false) do
-              %{acc | needs_pkt_len: true}
-            else
-              acc
-            end
-
-          _ ->
-            acc
-        end
-      end)
+    acc = analyze_ops_headers(prog.ops, acc0, is_l3?)
 
     headers =
       []
@@ -480,16 +527,93 @@ defmodule Refract.IR do
     }
   end
 
+  defp analyze_ops_headers(ops, acc0, is_l3?) do
+    need_eth = not is_l3?
+
+    Enum.reduce(ops, acc0, fn %Op{op: op, args: args}, acc ->
+      acc =
+        if Map.get(args, :emit) != nil do
+          %{
+            acc
+            | eth: acc.eth or need_eth,
+              ipv4: true,
+              udp: true,
+              tcp: true,
+              needs_header_cache: true
+          }
+        else
+          acc
+        end
+
+      case op do
+        :drop_invalid ->
+          %{acc | eth: acc.eth or need_eth, ipv4: true}
+
+        :blocklist_lookup ->
+          %{acc | eth: acc.eth or need_eth, ipv4: true, needs_header_cache: true}
+
+        :match_l4_port ->
+          proto = Map.get(args, :proto)
+
+          %{
+            acc
+            | eth: acc.eth or need_eth,
+              ipv4: true,
+              udp: acc.udp or proto == :udp,
+              tcp: acc.tcp or proto == :tcp,
+              needs_header_cache: true
+          }
+
+        :scope ->
+          proto = Map.get(args, :proto, :any)
+          inner_ops = Map.get(args, :ops, [])
+
+          acc = %{
+            acc
+            | eth: acc.eth or need_eth,
+              ipv4: true,
+              udp: acc.udp or proto in [:udp, :any],
+              tcp: acc.tcp or proto in [:tcp, :any],
+              needs_header_cache: true
+          }
+
+          if is_list(inner_ops), do: analyze_ops_headers(inner_ops, acc, is_l3?), else: acc
+
+        :emit_ringbuf ->
+          %{
+            acc
+            | eth: acc.eth or need_eth,
+              ipv4: true,
+              udp: true,
+              tcp: true,
+              needs_header_cache: true
+          }
+
+        :count_packets ->
+          if Map.get(args, :bytes, false) do
+            %{acc | needs_pkt_len: true}
+          else
+            acc
+          end
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
   @doc """
   Computes exact kernel stack bytes required by `program` within `ir_module`.
   """
   def stack_bytes(%Program{} = prog, %Module{} = ir, opts \\ []) do
     debug_trace = Keyword.get(opts, :debug_trace, Map.get(ir.meta, :debug_trace, false))
     hdrs = analyze_headers(prog, debug_trace: debug_trace)
+    all_ops = flatten_ops(prog.ops)
 
     uses_map_lookup =
       debug_trace or
-        Enum.any?(prog.ops, fn %Op{op: op, args: args} ->
+        pid_filter_enabled?(prog) or
+        Enum.any?(all_ops, fn %Op{op: op, args: args} ->
           op in [:blocklist_lookup, :count_packets, :count_tracepoint, :emit_ringbuf] or
             Map.get(args, :count) != nil or Map.get(args, :emit) != nil
         end)
@@ -498,7 +622,7 @@ defmodule Refract.IR do
     cache_bytes = if hdrs.needs_header_cache, do: 16, else: 0
 
     extra_bytes =
-      Enum.reduce(prog.ops, 0, fn %Op{op: op, args: args, stack_bytes: sb}, acc ->
+      Enum.reduce(all_ops, 0, fn %Op{op: op, args: args, stack_bytes: sb}, acc ->
         op_extra = if op == :alloc_stack, do: Map.get(args, :bytes, 0), else: 0
         acc + max(sb, 0) + max(op_extra, 0)
       end)
@@ -521,10 +645,16 @@ defmodule Refract.IR do
         :l4 -> {36, 7}
       end
 
-    Enum.reduce(prog.ops, %{instructions: base_insns, branches: base_branches}, fn op, acc ->
-      {di, db} = estimate_op_cost(op, debug_trace)
-      %{instructions: acc.instructions + di, branches: acc.branches + db}
-    end)
+    {pid_insns, pid_branches} = if pid_filter_enabled?(prog), do: {12, 1}, else: {0, 0}
+
+    Enum.reduce(
+      prog.ops,
+      %{instructions: base_insns + pid_insns, branches: base_branches + pid_branches},
+      fn op, acc ->
+        {di, db} = estimate_op_cost(op, debug_trace)
+        %{instructions: acc.instructions + di, branches: acc.branches + db}
+      end
+    )
   end
 
   @doc """
@@ -615,6 +745,18 @@ defmodule Refract.IR do
     "program #{inspect(prog)} has invalid IPv4 CIDR #{inspect(cidr)}"
   end
 
+  def format_error({:invalid_scope_proto, prog, proto}) do
+    "program #{inspect(prog)} has invalid scope proto #{inspect(proto)} (expected :tcp, :udp, or :any)"
+  end
+
+  def format_error({:invalid_scope_match, prog, match}) do
+    "program #{inspect(prog)} has invalid scope match #{inspect(match)} (expected :dport, :sport, or :either)"
+  end
+
+  def format_error({:invalid_pid_filter, prog, pids}) do
+    "program #{inspect(prog)} has invalid PID filter #{inspect(pids)} (expected list of positive integers)"
+  end
+
   def format_error(other), do: inspect(other)
 
   # ==================== Internal Normalization ====================
@@ -693,23 +835,32 @@ defmodule Refract.IR do
   defp normalize_program(%Program{} = p) do
     section = p.section || section_for_hook(p.hook)
     c_name = p.c_name || default_c_name(p.hook, p.name)
+    {ops, _next_id} = assign_plug_ids(p.ops, 1)
+    %{p | section: section, c_name: c_name, ops: ops}
+  end
 
-    {ops, _next_id} =
-      Enum.map_reduce(p.ops, 1, fn %Op{} = op, idx ->
+  defp assign_plug_ids(ops, idx0) do
+    Enum.map_reduce(ops, idx0, fn %Op{} = op, idx ->
+      {op, next_idx} =
         if op.plug_id && op.plug_id > 0 do
           {op, max(idx, op.plug_id + 1)}
         else
           {%{op | plug_id: idx}, idx + 1}
         end
-      end)
 
-    %{p | section: section, c_name: c_name, ops: ops}
+      if op.op == :scope and is_list(Map.get(op.args, :ops)) do
+        {inner_ops, after_inner} = assign_plug_ids(op.args.ops, next_idx)
+        {%{op | args: Map.put(op.args, :ops, inner_ops)}, after_inner}
+      else
+        {op, next_idx}
+      end
+    end)
   end
 
   defp count_samplers(programs, meta) do
     op_samplers =
       Enum.reduce(programs, 0, fn prog, acc ->
-        Enum.count(prog.ops, fn
+        Enum.count(flatten_ops(prog.ops), fn
           %Op{op: :emit_ringbuf, args: %{every: n}} when is_integer(n) and n > 1 -> true
           _ -> false
         end) + acc
@@ -743,6 +894,14 @@ defmodule Refract.IR do
         List.update_at(maps, idx, fn m ->
           %{m | max_entries: max(m.max_entries, sampler_count)}
         end)
+    end
+  end
+
+  defp ensure_pid_filter_map(maps) do
+    if Enum.any?(maps, &(&1.name == @pid_filter_map_name)) do
+      maps
+    else
+      maps ++ [pid_filter_map()]
     end
   end
 
@@ -888,7 +1047,8 @@ defmodule Refract.IR do
 
         errs = validate_hook(errs, p)
         errs = validate_default_action(errs, p)
-        errs = validate_ops(errs, p, maps_by_id, maps_by_name)
+        errs = validate_program_meta(errs, p)
+        errs = validate_ops(errs, p, p.ops, maps_by_id, maps_by_name)
         errs = validate_program_budgets(errs, p, ir, max_stack, max_insns, max_branches, debug_trace)
 
         {errs, MapSet.put(names, p.name), MapSet.put(cnames, p.c_name)}
@@ -899,6 +1059,10 @@ defmodule Refract.IR do
 
   defp validate_hook(errs, %Program{hook: :xdp}), do: errs
   defp validate_hook(errs, %Program{hook: {:tcx, dir}}) when dir in [:ingress, :egress], do: errs
+
+  defp validate_hook(errs, %Program{hook: {:cgroup_skb, dir}})
+       when dir in [:ingress, :egress],
+       do: errs
 
   defp validate_hook(errs, %Program{name: name, hook: {:tracepoint, target}})
        when is_binary(target) do
@@ -912,6 +1076,18 @@ defmodule Refract.IR do
     [{:invalid_hook, name, hook} | errs]
   end
 
+  defp validate_program_meta(errs, %Program{name: name, meta: %{pids: pids}}) when pids != nil do
+    cond do
+      is_list(pids) and Enum.all?(pids, &(is_integer(&1) and &1 > 0)) ->
+        errs
+
+      true ->
+        [{:invalid_pid_filter, name, pids} | errs]
+    end
+  end
+
+  defp validate_program_meta(errs, _prog), do: errs
+
   defp validate_default_action(errs, %Program{hook: {:tracepoint, _}}), do: errs
 
   defp validate_default_action(errs, %Program{name: name, hook: :xdp, default_action: act}) do
@@ -922,16 +1098,26 @@ defmodule Refract.IR do
     if act in @tcx_actions, do: errs, else: [{:invalid_action, name, :tcx, act} | errs]
   end
 
+  defp validate_default_action(errs, %Program{
+         name: name,
+         hook: {:cgroup_skb, _},
+         default_action: act
+       }) do
+    if act in @cgroup_skb_actions,
+      do: errs,
+      else: [{:invalid_action, name, :cgroup_skb, act} | errs]
+  end
+
   defp validate_default_action(errs, _), do: errs
 
-  defp validate_ops(errs, %Program{} = prog, maps_by_id, maps_by_name) do
-    Enum.reduce(prog.ops, errs, fn %Op{} = op, acc ->
+  defp validate_ops(errs, %Program{} = prog, ops, maps_by_id, maps_by_name) do
+    Enum.reduce(ops, errs, fn %Op{} = op, acc ->
       validate_op(acc, prog, op, maps_by_id, maps_by_name)
     end)
   end
 
   defp validate_op(errs, %Program{hook: {:tracepoint, _}, name: pname}, %Op{op: op}, _bi, _bn)
-       when op in [:drop_invalid, :match_l4_port, :blocklist_lookup, :count_packets] do
+       when op in [:drop_invalid, :match_l4_port, :blocklist_lookup, :count_packets, :scope] do
     [{:packet_op_in_tracepoint, pname, op} | errs]
   end
 
@@ -1030,6 +1216,36 @@ defmodule Refract.IR do
     validate_stream_map(errs, prog.name, stream_ref, bi, bn)
   end
 
+  defp validate_op(errs, prog, %Op{op: :scope, args: args}, bi, bn) do
+    proto = Map.get(args, :proto, :any)
+    match_dir = Map.get(args, :match, :dport)
+    ports = Map.get(args, :ports)
+    inner_ops = Map.get(args, :ops, [])
+
+    errs =
+      if proto in [:tcp, :udp, :any],
+        do: errs,
+        else: [{:invalid_scope_proto, prog.name, proto} | errs]
+
+    errs =
+      if match_dir in [:dport, :sport, :either],
+        do: errs,
+        else: [{:invalid_scope_match, prog.name, match_dir} | errs]
+
+    errs =
+      cond do
+        is_nil(ports) and proto in [:tcp, :udp] -> errs
+        is_nil(ports) -> [{:empty_ports, prog.name} | errs]
+        true -> validate_ports(errs, prog.name, ports)
+      end
+
+    if is_list(inner_ops) and Enum.all?(inner_ops, &match?(%Op{}, &1)) do
+      validate_ops(errs, prog, inner_ops, bi, bn)
+    else
+      [{:invalid_scope_ops, prog.name, inner_ops} | errs]
+    end
+  end
+
   defp validate_op(errs, prog, %Op{op: :alloc_stack, args: args}, _bi, _bn) do
     bytes = Map.get(args, :bytes, 0)
 
@@ -1071,6 +1287,12 @@ defmodule Refract.IR do
 
   defp validate_action(errs, %Program{name: pname, hook: {:tcx, _}}, action) do
     if action in @tcx_actions, do: errs, else: [{:invalid_action, pname, :tcx, action} | errs]
+  end
+
+  defp validate_action(errs, %Program{name: pname, hook: {:cgroup_skb, _}}, action) do
+    if action in @cgroup_skb_actions,
+      do: errs,
+      else: [{:invalid_action, pname, :cgroup_skb, action} | errs]
   end
 
   defp validate_action(errs, _prog, _action), do: errs
@@ -1221,6 +1443,28 @@ defmodule Refract.IR do
           sample_b = if every > 1, do: 2, else: 0
           {34 + sample_i, 3 + sample_b}
 
+        :scope ->
+          ports = Map.get(args, :ports) || []
+          match_dir = Map.get(args, :match, :dport)
+          nports = if is_list(ports), do: length(ports), else: 0
+          port_mult = if match_dir == :either, do: 2, else: 1
+          guard_i = 8 + nports * 2 * port_mult
+          guard_b = 3 + nports * port_mult
+
+          inner_ops = Map.get(args, :ops, [])
+
+          {inner_i, inner_b} =
+            if is_list(inner_ops) do
+              Enum.reduce(inner_ops, {0, 0}, fn inner_op, {ai, ab} ->
+                {oi, ob} = estimate_op_cost(inner_op, debug_trace)
+                {ai + oi, ab + ob}
+              end)
+            else
+              {0, 0}
+            end
+
+          {guard_i + inner_i, guard_b + inner_b}
+
         :alloc_stack ->
           {0, 0}
 
@@ -1233,7 +1477,7 @@ defmodule Refract.IR do
 
     {ci, cb} = if Map.get(args, :count) != nil, do: {12, 1}, else: {0, 0}
     {ei, eb} = if Map.get(args, :emit) != nil, do: {34, 3}, else: {0, 0}
-    {di, db} = if debug_trace and op != :alloc_stack, do: {38, 4}, else: {0, 0}
+    {di, db} = if debug_trace and op not in [:alloc_stack, :scope], do: {38, 4}, else: {0, 0}
 
     {base_i + ci + ei + di, base_b + cb + eb + db}
   end

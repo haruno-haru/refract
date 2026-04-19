@@ -53,7 +53,11 @@ defmodule Refract.DSL do
           xdp: 3,
           tcx: 2,
           tcx: 3,
+          cgroup: 2,
+          cgroup: 3,
           trace: 3,
+          trace: 4,
+          scope: 2,
           plug: 1,
           plug: 2,
           drop: 1,
@@ -153,10 +157,37 @@ defmodule Refract.DSL do
   end
 
   @doc """
+  Declares a Linux cgroup v2 `cgroup_skb` hook block (`direction: :ingress | :egress`).
+
+  Compiles to ELF section `"cgroup_skb/ingress"` or `"cgroup_skb/egress"` with
+  L3 IPv4 packet offsets (no 14-byte Ethernet header) and `cgroup_skb` verdicts
+  (`1` = `:pass`, `0` = `:drop`).
+  """
+  defmacro cgroup(name, do: block) do
+    dir = if name == :egress, do: :egress, else: :ingress
+    build_hook_block(name, {:cgroup_skb, dir}, [], block)
+  end
+
+  defmacro cgroup(name, opts, do: block) do
+    dir =
+      case opts do
+        kw when is_list(kw) ->
+          Keyword.get(kw, :direction, if(name == :egress, do: :egress, else: :ingress))
+
+        _ ->
+          if name == :egress, do: :egress, else: :ingress
+      end
+
+    build_hook_block(name, {:cgroup_skb, dir}, opts, block)
+  end
+
+  @doc """
   Declares a kernel `tracepoint` hook block.
 
   Target may be a `"category/name"` string or keyword options
   `[tracepoint: "category/name"]` / `[category: "syscalls", name: "sys_enter_openat"]`.
+  Pass `filter_pids: true` or `pids: [os_pid, ...]` to compile in an entry PID
+  filter backed by the hidden `"__refract_pid_filter"` `HASH` map.
   """
   defmacro trace(name, target_or_opts, do: block) do
     {target, opts} =
@@ -178,6 +209,10 @@ defmodule Refract.DSL do
     build_hook_block(name, {:tracepoint, target}, opts, block)
   end
 
+  defmacro trace(name, target, opts, do: block) when is_binary(target) do
+    build_hook_block(name, {:tracepoint, target}, opts, block)
+  end
+
   defp build_hook_block(name, hook, opts, block) do
     quote do
       if Module.get_attribute(__MODULE__, :__refract_in_hook__) do
@@ -196,13 +231,30 @@ defmodule Refract.DSL do
       __hook__ = unquote(Macro.escape(hook))
       __name__ = unquote(name)
 
+      __meta__ =
+        %{}
+        |> then(fn m ->
+          if Keyword.get(__opts__, :filter_pids, false),
+            do: Map.put(m, :filter_pids, true),
+            else: m
+        end)
+        |> then(fn m ->
+          case Keyword.get(__opts__, :pids) do
+            nil -> m
+            single when is_integer(single) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, [single])
+            list when is_list(list) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, list)
+            other -> Map.put(m, :pids, other)
+          end
+        end)
+
       @__refract_programs__ %Refract.IR.Program{
         name: __name__,
         c_name: Keyword.get(__opts__, :prog_name, Refract.IR.default_c_name(__hook__, __name__)),
         hook: __hook__,
         section: Keyword.get(__opts__, :section, Refract.IR.section_for_hook(__hook__)),
         ops: __ops__,
-        default_action: __default__
+        default_action: __default__,
+        meta: __meta__
       }
 
       Module.put_attribute(__MODULE__, :__refract_in_hook__, false)
@@ -211,6 +263,37 @@ defmodule Refract.DSL do
   end
 
   # ==================== Pipeline Statements Inside Hook Blocks ====================
+
+  @doc """
+  Scopes a block of packet rules to matching L4 ports and/or protocol inside an
+  `xdp`, `tcx`, or `cgroup` hook block.
+
+  Packets that do not match the scope guard skip every rule inside the block
+  untouched and continue to subsequent rules or `default`.
+
+  Options:
+    * `:ports` - integer port or list of ports in `1..65535` (also accepts
+      `:dport` or `:sport` shorthands)
+    * `:proto` - `:any` (default, matching TCP or UDP), `:tcp`, or `:udp`
+    * `:match` - `:dport` (default), `:sport`, or `:either`
+  """
+  defmacro scope(opts, do: block) do
+    file = __CALLER__.file
+    line = __CALLER__.line
+
+    quote do
+      __refract_prev_ops__ = Refract.DSL.__begin_scope__(__MODULE__, unquote(file), unquote(line))
+      unquote(block)
+
+      Refract.DSL.__end_scope__(
+        __MODULE__,
+        __refract_prev_ops__,
+        unquote(opts),
+        unquote(file),
+        unquote(line)
+      )
+    end
+  end
 
   @doc """
   Appends a `Refract.Plug` module to the current hook pipeline.
@@ -286,12 +369,76 @@ defmodule Refract.DSL do
   # ==================== Compile-Time Support ====================
 
   @doc false
+  def __begin_scope__(mod, file, line) do
+    if not Module.get_attribute(mod, :__refract_in_hook__) do
+      raise CompileError,
+        file: file,
+        line: line,
+        description: "scope/2 must be called inside an xdp, tcx, or cgroup hook block"
+    end
+
+    prev = Module.get_attribute(mod, :__refract_hook_ops__) || []
+    Module.put_attribute(mod, :__refract_hook_ops__, [])
+    prev
+  end
+
+  @doc false
+  def __end_scope__(mod, prev_ops, opts, file, line) when is_list(opts) do
+    inner_ops = (Module.get_attribute(mod, :__refract_hook_ops__) || []) |> Enum.reverse()
+    proto = Keyword.get(opts, :proto, :any)
+
+    {match_dir, raw_ports} =
+      cond do
+        Keyword.has_key?(opts, :dport) ->
+          {:dport, Keyword.fetch!(opts, :dport)}
+
+        Keyword.has_key?(opts, :sport) ->
+          {:sport, Keyword.fetch!(opts, :sport)}
+
+        Keyword.has_key?(opts, :ports) ->
+          {Keyword.get(opts, :match, :dport), Keyword.fetch!(opts, :ports)}
+
+        true ->
+          {Keyword.get(opts, :match, :dport), nil}
+      end
+
+    ports =
+      case raw_ports do
+        nil -> nil
+        list when is_list(list) -> list
+        single -> [single]
+      end
+
+    desc =
+      case ports do
+        nil -> "scope proto=#{proto}"
+        list -> "scope proto=#{proto} #{match_dir}=#{BpfPlug.format_ports(list)}"
+      end
+
+    scope_op = %IR.Op{
+      op: :scope,
+      args: %{
+        proto: proto,
+        match: match_dir,
+        ports: ports,
+        ops: inner_ops
+      },
+      plug: Refract.DSL.Scope,
+      file: file,
+      line: line,
+      desc: desc
+    }
+
+    Module.put_attribute(mod, :__refract_hook_ops__, [scope_op | prev_ops])
+  end
+
+  @doc false
   def __add_plug__(mod, plug_mod, opts, file, line) do
     if not Module.get_attribute(mod, :__refract_in_hook__) do
       raise CompileError,
         file: file,
         line: line,
-        description: "plug/drop/pass must be called inside an xdp, tcx, or trace hook block"
+        description: "plug/drop/pass must be called inside an xdp, tcx, cgroup, or trace hook block"
     end
 
     {plug_maps, ops} = BpfPlug.expand(plug_mod, opts, file: file, line: line)
@@ -409,7 +556,161 @@ defmodule Refract.DSL do
       def simulate(hook_name, packet_bin, state \\ %{}) do
         Refract.Sim.run(@__refract_ir__, hook_name, packet_bin, state)
       end
+
+      @doc """
+      Returns an OTP supervisor child specification for this policy module.
+
+      Computes a deterministic unique `:id` from the module and attachment
+      target so multiple instances targeting different interfaces, cgroups,
+      systemd units, or PIDs coexist cleanly inside one `Supervisor`.
+      """
+      def child_spec(opts) do
+        Refract.DSL.build_child_spec(__MODULE__, opts)
+      end
+
+      defoverridable child_spec: 1
+
+      @doc """
+      Starts this policy module under a linked `Refract.Server` (or
+      `Refract.Supervisor` when given a list of multiple targets).
+      """
+      def start_link(opts \\ []) do
+        Refract.DSL.start_module_link(__MODULE__, opts)
+      end
+
+      @doc """
+      Attaches this compiled policy module to `target_or_targets`.
+      """
+      def attach(target_or_targets, opts \\ []) when is_list(opts) do
+        Refract.attach(__MODULE__, target_or_targets, opts)
+      end
+
+      @doc """
+      Detaches a running policy server or supervisor handle cleanly.
+      """
+      def detach(handle, reason \\ :normal) do
+        Refract.detach(handle, reason)
+      end
+
+      @doc """
+      Atomically hot-swaps a running server attached from this policy module.
+      """
+      def hot_swap(handle, source, opts \\ []) when is_list(opts) do
+        Refract.hot_swap(handle, source, opts)
+      end
+
+      @doc """
+      Returns live status telemetry for a running policy server.
+      """
+      def status(handle, timeout \\ 5_000) do
+        Refract.status(handle, timeout)
+      end
     end
+  end
+
+  @reserved_child_keys [
+    :id,
+    :name,
+    :target,
+    :targets,
+    :hooks,
+    :attach,
+    :pids,
+    :pin_dir,
+    :ringbuf_map,
+    :ringbuf_mode,
+    :ringbuf_max_events,
+    :ringbuf_max_bytes,
+    :on_event,
+    :enable_stats,
+    :reuse_maps,
+    :open_opts,
+    :compile_opts,
+    :map_specs,
+    :source_map,
+    :program,
+    :restart,
+    :shutdown
+  ]
+
+  @doc false
+  def normalize_child_opts(opts) do
+    cond do
+      Refract.Target.target?(opts) ->
+        [target: opts]
+
+      is_map(opts) ->
+        [targets: opts]
+
+      is_list(opts) ->
+        cond do
+          Refract.Target.target_list?(opts) ->
+            [targets: opts]
+
+          Keyword.keyword?(opts) and Enum.any?(opts, fn {k, _} -> k in @reserved_child_keys end) ->
+            opts
+
+          Refract.Target.named_hooks?(opts) ->
+            [targets: opts]
+
+          true ->
+            opts
+        end
+
+      true ->
+        [target: opts]
+    end
+  end
+
+  @doc false
+  def build_child_spec(mod, raw_opts) do
+    opts = normalize_child_opts(raw_opts)
+
+    id_key =
+      Keyword.get(opts, :id) ||
+        Keyword.get(opts, :name) ||
+        Keyword.get(opts, :target) ||
+        Keyword.get(opts, :targets) ||
+        Keyword.get(opts, :hooks) ||
+        Keyword.get(opts, :attach)
+
+    id = if is_nil(id_key), do: mod, else: {mod, id_key}
+
+    %{
+      id: id,
+      start: {mod, :start_link, [opts]},
+      type: :worker,
+      restart: Keyword.get(opts, :restart, :permanent),
+      shutdown: Keyword.get(opts, :shutdown, 5_000)
+    }
+  end
+
+  @doc false
+  def start_module_link(mod, raw_opts) do
+    opts =
+      raw_opts
+      |> normalize_child_opts()
+      |> Keyword.drop([:id, :restart, :shutdown])
+
+    {attach_spec, rest} =
+      cond do
+        Keyword.has_key?(opts, :targets) ->
+          Keyword.pop!(opts, :targets)
+
+        Keyword.has_key?(opts, :hooks) ->
+          Keyword.pop!(opts, :hooks)
+
+        Keyword.has_key?(opts, :target) ->
+          Keyword.pop!(opts, :target)
+
+        Keyword.has_key?(opts, :attach) ->
+          Keyword.pop!(opts, :attach)
+
+        true ->
+          {:none, opts}
+      end
+
+    Refract.attach(mod, attach_spec, rest)
   end
 
   @doc false

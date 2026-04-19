@@ -200,6 +200,27 @@ defmodule Refract.Probe do
     |> check_memlock(caps, ver, ver_str)
   end
 
+  defp evaluate_linux_feature(caps, feat) when feat in [:cgroup_skb, :cgroup] do
+    ver = kernel_version(caps)
+    ver_str = format_version(ver)
+
+    []
+    |> check_cond(
+      version_at_least?(ver, {5, 7, 0}),
+      "cgroup bpf_link requires Linux >= 5.7 (detected #{ver_str}); upgrade kernel"
+    )
+    |> check_cond(
+      not version_at_least?(ver, {5, 7, 0}) or get_nested_bool(caps, [:links, :cgroup_link], true),
+      "cgroup link support is unavailable on Linux #{ver_str}"
+    )
+    |> check_cond(
+      get_nested_bool(caps, [:progs, :cgroup_skb], true),
+      "cgroup_skb program type is not supported on Linux #{ver_str}"
+    )
+    |> check_net_bpf_caps(caps)
+    |> check_memlock(caps, ver, ver_str)
+  end
+
   defp evaluate_linux_feature(caps, map_feature)
        when map_feature in [:ringbuf, :lpm_trie, :lru_hash, :percpu_array, :percpu_hash, :array, :hash] do
     {req_ver, req_label} = map_min_version(map_feature)
@@ -455,11 +476,13 @@ defmodule Refract.Probe do
       progs: %{
         xdp: false,
         sched_cls: false,
+        cgroup_skb: false,
         tracepoint: false
       },
       links: %{
         xdp_link: false,
         tcx: false,
+        cgroup_link: false,
         link_update: false,
         lookup_batch: false,
         enable_stats: false

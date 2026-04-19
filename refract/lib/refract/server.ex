@@ -37,6 +37,7 @@ defmodule Refract.Server do
   alias Refract.Packet
   alias Refract.RingBuf
   alias Refract.Schema
+  alias Refract.Target
   alias Refract.Telemetry
 
   @default_ringbuf_max_events 512
@@ -70,6 +71,7 @@ defmodule Refract.Server do
     :prod_elf,
     :prod_ir,
     :prod_map_specs,
+    :pids,
     programs: [],
     links: %{},
     multi_hook: false,
@@ -278,8 +280,8 @@ defmodule Refract.Server do
     compile_opts = Keyword.get(opts, :compile_opts, [])
     open_opts = Keyword.get(opts, :open_opts, %{})
     reuse_maps = Keyword.get(opts, :reuse_maps, %{})
-    attach_spec = Keyword.get(opts, :attach, :none)
-    hooks_opt = Keyword.get(opts, :hooks)
+    attach_spec = Keyword.get(opts, :attach, Keyword.get(opts, :target, :none))
+    hooks_opt = Keyword.get(opts, :hooks, Keyword.get(opts, :targets))
     ringbuf_map = Keyword.get(opts, :ringbuf_map)
     ringbuf_mode = Keyword.get(opts, :ringbuf_mode, :list)
     ringbuf_max_events = Keyword.get(opts, :ringbuf_max_events, @default_ringbuf_max_events)
@@ -292,7 +294,12 @@ defmodule Refract.Server do
     with :ok <- validate_ringbuf_opts(ringbuf_mode, ringbuf_max_events, ringbuf_max_bytes),
          :ok <- validate_pin_dir(pin_dir),
          {:ok, normalized_hooks} <- normalize_hooks_opt(hooks_opt),
+         {:ok, resolved_attach, resolved_hooks, target_pids} <-
+           resolve_targets(attach_spec, normalized_hooks),
+         {:ok, explicit_pids} <- normalize_pids(Keyword.get(opts, :pids) || target_pids),
          {:ok, compiled} <- compile_source(opts, compile_opts),
+         effective_pids = explicit_pids || extract_ir_pids(compiled.ir),
+         {:ok, compiled} <- maybe_apply_pid_filter(compiled, effective_pids, compile_opts),
          {:ok, %{object: obj, programs: progs, maps: maps}} <-
            Native.object_open_mem(compiled.elf, open_opts) do
       source_map =
@@ -306,9 +313,10 @@ defmodule Refract.Server do
       cfg = %{
         opts: opts,
         reuse_maps: reuse_maps,
-        attach_spec: attach_spec,
-        hooks: normalized_hooks,
-        multi_hook: normalized_hooks != nil,
+        attach_spec: resolved_attach,
+        hooks: resolved_hooks,
+        multi_hook: resolved_hooks != nil,
+        pids: effective_pids,
         ringbuf_map: ringbuf_map,
         ringbuf_mode: ringbuf_mode,
         ringbuf_max_events: ringbuf_max_events,
@@ -346,6 +354,7 @@ defmodule Refract.Server do
 
     with :ok <- apply_map_reuse(obj, cfg.reuse_maps),
          :ok <- load_object_with_diagnostics(obj, cfg.source_map, prog_hint),
+         :ok <- maybe_populate_pid_filter(obj, cfg.pids),
          {:ok, prog_name} <- resolve_program_name(Keyword.get(cfg.opts, :program), progs, cfg.ir),
          {:ok, link} <- Link.attach(obj, prog_name, cfg.attach_spec) do
       links_map =
@@ -417,6 +426,7 @@ defmodule Refract.Server do
     with {:ok, resolved_hooks} <- resolve_hooks(cfg.hooks, cfg.ir, progs),
          :ok <- apply_map_reuse(obj, cfg.reuse_maps),
          :ok <- load_object_with_diagnostics(obj, cfg.source_map, first_prog_name(progs)),
+         :ok <- maybe_populate_pid_filter(obj, cfg.pids),
          {:ok, links_map, first_entry} <- attach_multi_hooks(obj, resolved_hooks, nil) do
       case init_ringbuf_and_stats(obj, cfg.ringbuf_map, cfg.enable_stats) do
         {:ok, rb, sel_ref, stats_guard} ->
@@ -452,6 +462,7 @@ defmodule Refract.Server do
 
         with :ok <- apply_map_reuse(obj, merged_reuse),
              :ok <- load_object_with_diagnostics(obj, cfg.source_map, first_prog_name(progs)),
+             :ok <- maybe_populate_pid_filter(obj, cfg.pids),
              {:ok, links_map, first_entry, any_adopted} <-
                attach_or_adopt_multi_hooks_pinned(obj, resolved_hooks, pin_dir) do
           pin_res =
@@ -514,6 +525,7 @@ defmodule Refract.Server do
       result =
         with :ok <- apply_map_reuse(obj, merged_reuse),
              :ok <- load_object_with_diagnostics(obj, cfg.source_map, prog_hint),
+             :ok <- maybe_populate_pid_filter(obj, cfg.pids),
              {:ok, prog_name} <- resolve_program_name(Keyword.get(cfg.opts, :program), progs, cfg.ir),
              :ok <- Link.update_program(link, obj, prog_name),
              {:ok, all_pinned_maps, newly_pinned_maps} <-
@@ -567,6 +579,7 @@ defmodule Refract.Server do
 
     with :ok <- apply_map_reuse(obj, merged_reuse),
          :ok <- load_object_with_diagnostics(obj, cfg.source_map, prog_hint),
+         :ok <- maybe_populate_pid_filter(obj, cfg.pids),
          {:ok, prog_name} <- resolve_program_name(Keyword.get(cfg.opts, :program), progs, cfg.ir),
          {:ok, link} <- Link.attach(obj, prog_name, cfg.attach_spec) do
       pin_result =
@@ -660,6 +673,7 @@ defmodule Refract.Server do
       prod_ir: cfg.ir,
       prod_source_map: cfg.source_map,
       prod_map_specs: cfg.map_specs,
+      pids: cfg.pids,
       ringbuf_max_events: cfg.ringbuf_max_events,
       ringbuf_max_bytes: cfg.ringbuf_max_bytes,
       ringbuf_mode: cfg.ringbuf_mode
@@ -1251,7 +1265,7 @@ defmodule Refract.Server do
     progs
     |> Enum.reverse()
     |> Enum.reduce(base, fn %Program{ops: ops}, acc ->
-      Enum.reduce(ops, acc, fn op, acc2 ->
+      Enum.reduce(IR.flatten_ops(ops), acc, fn op, acc2 ->
         Map.put(acc2, op.plug_id, op.plug)
       end)
     end)
@@ -1276,6 +1290,7 @@ defmodule Refract.Server do
       end
 
     with {:ok, cand} <- compile_source(normalize_source(source), compile_opts),
+         {:ok, cand} <- maybe_apply_pid_filter(cand, state.pids, compile_opts),
          t_swap = System.monotonic_time(:microsecond),
          {:ok, %{object: new_obj, programs: new_progs, maps: new_maps}} <-
            Native.object_open_mem(cand.elf, open_opts) do
@@ -1811,6 +1826,109 @@ defmodule Refract.Server do
   end
 
   defp normalize_hooks_opt(other), do: {:error, {:invalid_hooks, other}}
+
+  defp resolve_targets(attach_spec, nil) do
+    {base_target, pids} = Target.extract_pids(attach_spec)
+
+    with {:ok, resolved} <- Target.resolve(base_target) do
+      {:ok, resolved, nil, pids}
+    end
+  end
+
+  defp resolve_targets(_attach_spec, hooks) when is_list(hooks) do
+    hooks
+    |> Enum.reduce_while({:ok, [], nil}, fn {hook_name, spec}, {:ok, acc, pids_acc} ->
+      {base_target, tp_pids} = Target.extract_pids(spec)
+
+      case Target.resolve(base_target) do
+        {:ok, resolved} ->
+          next_pids = merge_pids(pids_acc, tp_pids)
+          {:cont, {:ok, [{hook_name, resolved} | acc], next_pids}}
+
+        {:error, _} = err ->
+          {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, rev, pids} -> {:ok, :none, Enum.reverse(rev), pids}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp merge_pids(nil, nil), do: nil
+  defp merge_pids(nil, pids), do: pids
+  defp merge_pids(pids, nil), do: pids
+  defp merge_pids(a, b), do: List.wrap(a) ++ List.wrap(b)
+
+  defp normalize_pids(nil), do: {:ok, nil}
+  defp normalize_pids(pid) when is_integer(pid) and pid > 0, do: {:ok, [pid]}
+
+  defp normalize_pids(pids) when is_list(pids) do
+    if Enum.all?(pids, &(is_integer(&1) and &1 > 0)) do
+      {:ok, Enum.uniq(pids)}
+    else
+      {:error, {:invalid_pid_filter, pids}}
+    end
+  end
+
+  defp normalize_pids(other), do: {:error, {:invalid_pid_filter, other}}
+
+  defp extract_ir_pids(%IR.Module{programs: progs}) do
+    pids =
+      progs
+      |> Enum.flat_map(fn %Program{meta: meta} ->
+        case Map.get(meta || %{}, :pids) do
+          list when is_list(list) -> list
+          _ -> []
+        end
+      end)
+      |> Enum.uniq()
+
+    if pids == [], do: nil, else: pids
+  end
+
+  defp extract_ir_pids(_), do: nil
+
+  defp maybe_apply_pid_filter(cand, nil, _compile_opts), do: {:ok, cand}
+
+  defp maybe_apply_pid_filter(%{ir: %IR.Module{} = ir} = cand, pids, compile_opts)
+       when is_list(pids) do
+    has_tp? = Enum.any?(ir.programs, &match?(%Program{hook: {:tracepoint, _}}, &1))
+    already_filtered? = Enum.any?(ir.maps, &(&1.name == IR.pid_filter_map_name()))
+
+    if has_tp? and not already_filtered? do
+      filtered_ir = IR.with_pid_filter(ir, pids: pids)
+
+      with {:ok, res} <- Compiler.Pure.compile_ir(filtered_ir, compile_opts) do
+        {:ok,
+         %{
+           cand
+           | elf: res.elf,
+             ir: res.ir,
+             source_map: res.source_map,
+             compile_us: cand.compile_us + res.elapsed_us
+         }}
+      end
+    else
+      {:ok, cand}
+    end
+  end
+
+  defp maybe_apply_pid_filter(cand, _pids, _compile_opts), do: {:ok, cand}
+
+  defp maybe_populate_pid_filter(_obj, nil), do: :ok
+  defp maybe_populate_pid_filter(_obj, []), do: :ok
+
+  defp maybe_populate_pid_filter(obj, pids) when is_list(pids) do
+    map_name = IR.pid_filter_map_name()
+
+    Enum.reduce_while(pids, :ok, fn pid, :ok ->
+      case BpfMap.update(obj, map_name, <<pid::little-unsigned-32>>, <<1::little-unsigned-32>>, :any) do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
 
   defp resolve_hooks(hooks, ir, progs) do
     Enum.reduce_while(hooks, {:ok, []}, fn {hook_name, attach_spec}, {:ok, acc} ->

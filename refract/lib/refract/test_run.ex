@@ -55,6 +55,15 @@ defmodule Refract.TestRun do
   def decode_xdp_action(n) when is_integer(n) and n >= 0, do: {:raw, n}
 
   @doc """
+  Decodes an integer `cgroup_skb` return value (`1` = `:pass`, `0` = `:drop`)
+  into its symbolic action atom or `{:raw, retval}`.
+  """
+  @spec decode_cgroup_skb_action(non_neg_integer()) :: :pass | :drop | {:raw, non_neg_integer()}
+  def decode_cgroup_skb_action(1), do: :pass
+  def decode_cgroup_skb_action(0), do: :drop
+  def decode_cgroup_skb_action(n) when is_integer(n) and n >= 0, do: {:raw, n}
+
+  @doc """
   Computes the clamped output buffer size matching the NIF allocation rules:
   `min(1 MiB, max(data_in_size + 256, requested))`.
   """

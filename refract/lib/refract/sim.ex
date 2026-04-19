@@ -76,10 +76,16 @@ defmodule Refract.Sim do
       maps_by_id: maps_by_id,
       maps_by_name: maps_by_name,
       debug_trace: debug_trace,
-      debug_active: debug_active
+      debug_active: debug_active,
+      pid: Map.get(state, :pid)
     }
 
-    {action, trace, sim} = execute_ops(prog.ops, ctx, [], sim)
+    {action, trace, sim} =
+      if IR.pid_filter_enabled?(prog) and not tracepoint_pid_allowed?(prog, ctx.pid, sim.maps) do
+        {:ok, [{:pid_filter, {:skip, ctx.pid}}], sim}
+      else
+        execute_ops(prog.ops, ctx, [], sim)
+      end
 
     decoded_events =
       Map.new(sim.ringbuf, fn {stream_id, bins} ->
@@ -127,7 +133,14 @@ defmodule Refract.Sim do
   defp execute_ops([%Op{op: :drop_invalid, args: args} = op | rest], ctx, trace, sim) do
     parsed = ctx.parsed
 
-    if not parsed.eth_ok or parsed.ipv4_invalid do
+    invalid? =
+      if match?({:cgroup_skb, _}, ctx.prog.hook) do
+        parsed.ipv4_invalid
+      else
+        not parsed.eth_ok or parsed.ipv4_invalid
+      end
+
+    if invalid? do
       sim =
         sim
         |> maybe_inc_counter(ctx, Map.get(args, :count), 0, 1)
@@ -138,6 +151,17 @@ defmodule Refract.Sim do
     else
       sim = maybe_emit_debug(ctx, op, :cont, sim)
       execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+    end
+  end
+
+  defp execute_ops([%Op{op: :scope, args: args} = op | rest], ctx, trace, sim) do
+    scope_mod = op.plug || Refract.DSL.Scope
+
+    if scope_matches?(ctx.parsed, args) do
+      inner_ops = Map.get(args, :ops, [])
+      execute_ops(inner_ops ++ rest, ctx, [{scope_mod, :enter} | trace], sim)
+    else
+      execute_ops(rest, ctx, [{scope_mod, :skip} | trace], sim)
     end
   end
 
@@ -256,6 +280,46 @@ defmodule Refract.Sim do
     }
   end
 
+  defp parse_packet({:cgroup_skb, _}, bin) when is_binary(bin) do
+    l3 = Packet.strip_ethernet(bin)
+    pkt_len = byte_size(l3)
+
+    base = %{
+      eth_ok: false,
+      ipv4_ok: false,
+      ipv4_invalid: false,
+      l4_ok: false,
+      proto: 0,
+      ipv4_src: <<0, 0, 0, 0>>,
+      ipv4_dst: <<0, 0, 0, 0>>,
+      sport: 0,
+      dport: 0,
+      pkt_len: pkt_len
+    }
+
+    case l3 do
+      <<>> ->
+        %{base | ipv4_invalid: true}
+
+      <<ver_ihl::8, _::binary>> ->
+        ver = ver_ihl >>> 4
+
+        cond do
+          ver == 6 ->
+            base
+
+          ver != 4 ->
+            %{base | ipv4_invalid: true}
+
+          pkt_len < 20 ->
+            %{base | ipv4_invalid: true}
+
+          true ->
+            parse_ipv4_and_l4_l3(base, l3, ver_ihl, pkt_len)
+        end
+    end
+  end
+
   defp parse_packet(_hook, bin) when is_binary(bin) do
     pkt_len = byte_size(bin)
 
@@ -316,6 +380,79 @@ defmodule Refract.Sim do
       else
         st
       end
+    end
+  end
+
+  defp parse_ipv4_and_l4_l3(st, l3, ver_ihl, pkt_len) do
+    ihl = ver_ihl &&& 0x0F
+
+    if ihl < 5 do
+      %{st | ipv4_invalid: true}
+    else
+      <<_ip_head::binary-size(9), proto::8, _csum::16, ipv4_src::binary-size(4),
+        ipv4_dst::binary-size(4), _tail::binary>> = l3
+
+      st = %{
+        st
+        | ipv4_ok: true,
+          proto: proto,
+          ipv4_src: ipv4_src,
+          ipv4_dst: ipv4_dst
+      }
+
+      l4_off = ihl * 4
+
+      if proto in [6, 17] and pkt_len >= l4_off + 4 do
+        <<sport::big-16, dport::big-16>> = binary_part(l3, l4_off, 4)
+        %{st | l4_ok: true, sport: sport, dport: dport}
+      else
+        st
+      end
+    end
+  end
+
+  defp scope_matches?(parsed, args) do
+    proto = Map.get(args, :proto, :any)
+    match_dir = Map.get(args, :match, :dport)
+    ports = Map.get(args, :ports)
+
+    proto_ok =
+      case proto do
+        :any -> parsed.proto in [6, 17]
+        :tcp -> parsed.proto == 6
+        :udp -> parsed.proto == 17
+      end
+
+    port_ok =
+      cond do
+        is_nil(ports) -> true
+        match_dir == :dport -> parsed.dport in ports
+        match_dir == :sport -> parsed.sport in ports
+        match_dir == :either -> parsed.dport in ports or parsed.sport in ports
+      end
+
+    parsed.l4_ok and proto_ok and port_ok
+  end
+
+  defp tracepoint_pid_allowed?(prog, pid, maps) do
+    pid_map_id = String.to_atom(IR.pid_filter_map_name())
+    entries = Map.get(maps, pid_map_id) || Map.get(prog.meta || %{}, :pids)
+
+    cond do
+      is_nil(pid) ->
+        false
+
+      is_nil(entries) ->
+        false
+
+      true ->
+        allowed = extract_entry_keys(entries)
+
+        Enum.any?(allowed, fn
+          ^pid -> true
+          <<^pid::little-unsigned-32>> -> true
+          _ -> false
+        end)
     end
   end
 

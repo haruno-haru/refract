@@ -26,15 +26,27 @@ defmodule Refract.Plugs.Blocklist do
 
   @impl Refract.Plug
   def init(opts) when is_list(opts) do
-    map_id = Keyword.get(opts, :map) || Keyword.get(opts, :list)
+    {map_id, default_field} =
+      cond do
+        Keyword.has_key?(opts, :dst_in) -> {Keyword.fetch!(opts, :dst_in), :dst}
+        Keyword.has_key?(opts, :src_in) -> {Keyword.fetch!(opts, :src_in), :src}
+        true -> {Keyword.get(opts, :map) || Keyword.get(opts, :list), :src}
+      end
 
     if is_nil(map_id) do
-      raise ArgumentError, "Refract.Plugs.Blocklist requires :map option"
+      raise ArgumentError, "Refract.Plugs.Blocklist requires :map, :src_in, or :dst_in option"
+    end
+
+    field = Keyword.get(opts, :field, default_field)
+
+    if field not in [:src, :dst] do
+      raise ArgumentError,
+            "Refract.Plugs.Blocklist :field must be :src or :dst, got: #{inspect(field)}"
     end
 
     %{
       map: map_id,
-      field: Keyword.get(opts, :field, :src),
+      field: field,
       action: Keyword.get(opts, :action, :drop),
       count: Keyword.get(opts, :count),
       emit: Keyword.get(opts, :emit),

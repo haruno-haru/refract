@@ -43,6 +43,7 @@ defmodule Refract.Native do
     do: :erlang.nif_error(:nif_not_loaded)
 
   def attach_tracepoint(_obj, _prog_name, _category, _name), do: :erlang.nif_error(:nif_not_loaded)
+  def attach_cgroup(_obj, _prog_name, _cgroup_path), do: :erlang.nif_error(:nif_not_loaded)
 
   def link_update_program(_link, _obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
   def link_destroy(_link), do: :erlang.nif_error(:nif_not_loaded)

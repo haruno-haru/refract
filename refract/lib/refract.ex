@@ -42,6 +42,8 @@ defmodule Refract do
   alias Refract.Probe
   alias Refract.Server
   alias Refract.Sim
+  alias Refract.Supervisor, as: BpfSupervisor
+  alias Refract.Target
   alias Refract.Telemetry
   alias Refract.Test, as: BpfTest
   alias Refract.TestRun
@@ -134,13 +136,28 @@ defmodule Refract do
     inferred_maps = infer_referenced_maps(ops)
     maps = DSL.merge_maps(declared_maps, plug_maps ++ inferred_maps)
 
+    meta =
+      %{}
+      |> then(fn m ->
+        if Keyword.get(opts, :filter_pids, false), do: Map.put(m, :filter_pids, true), else: m
+      end)
+      |> then(fn m ->
+        case Keyword.get(opts, :pids) do
+          nil -> m
+          single when is_integer(single) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, [single])
+          list when is_list(list) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, list)
+          other -> Map.put(m, :pids, other)
+        end
+      end)
+
     prog = %Program{
       name: name,
       c_name: Keyword.get(opts, :prog_name, IR.default_c_name(hook, name)),
       hook: hook,
       section: Keyword.get(opts, :section, IR.section_for_hook(hook)),
       ops: ops,
-      default_action: default_action
+      default_action: default_action,
+      meta: meta
     }
 
     ir_module = %IR.Module{
@@ -209,18 +226,7 @@ defmodule Refract do
             headers: IR.analyze_headers(p),
             stack_bytes: IR.stack_bytes(p, ir),
             budget: IR.estimate_budget(p, ir),
-            ops:
-              Enum.map(p.ops, fn op ->
-                %{
-                  plug_id: op.plug_id,
-                  plug: op.plug,
-                  op: op.op,
-                  args: op.args,
-                  file: op.file,
-                  line: op.line,
-                  desc: op.desc
-                }
-              end)
+            ops: Enum.map(p.ops, &summarize_op/1)
           }
         end)
     }
@@ -267,8 +273,41 @@ defmodule Refract do
   end
 
   @doc """
-  Compiles (if needed), loads, and attaches an eBPF program (or multi-hook
-  module) under a linked `Refract.Server`.
+  Starts a linked `Refract.Supervisor` supervising a list of policy child specs.
+
+  Accepts standard OTP child specs (`{MyPolicy, target: ...}`) as well as
+  concise target shorthands (`{MyPolicy, {:xdp, "eth0"}}`,
+  `{MyPolicy, {:cgroup, "/sys/fs/cgroup/app"}}`, `{MyPolicy, {:systemd, "app.service"}}`).
+
+  Call `Refract.detach/1` on the returned supervisor PID to stop all children
+  and automatically detach every unpinned kernel link.
+  """
+  def attach(children) when is_list(children) do
+    BpfSupervisor.start_link(children, [])
+  end
+
+  @doc """
+  Attaches either:
+    * A list of supervised policy children with supervisor options
+      (`Refract.attach(children, strategy: :one_for_one, name: MySup)`)
+    * A single policy/source to one target, a list of targets (starts a
+      `Refract.Supervisor` running one worker per target), or a keyword/map of
+      named hooks for a multi-hook module (starts one `Refract.Server`)
+  """
+  def attach(children, sup_opts) when is_list(children) and is_list(sup_opts) do
+    if supervisor_children?(children) and supervisor_opts?(sup_opts) do
+      BpfSupervisor.start_link(children, sup_opts)
+    else
+      attach(children, sup_opts, [])
+    end
+  end
+
+  def attach(source, attach_spec) do
+    attach(source, attach_spec, [])
+  end
+
+  @doc """
+  Compiles (if needed), loads, and attaches an eBPF policy or program.
 
   `source` may be a `use Refract` module, a `%Refract.IR.Module{}`, a compiled
   ELF binary, `{:elf, bin}`, `{:pure_spec, spec}`, `{:c, src}` /
@@ -278,11 +317,68 @@ defmodule Refract do
     * `:none`
     * `{:xdp, ifname_or_index}` or `{:xdp, ifname_or_index, xdp_opts}`
     * `{:tcx, ifname_or_index, :ingress | :egress}` or with `tcx_opts`
-    * `{:tracepoint, category, name}`
-    * A keyword list or map of named hooks (e.g.
-      `[ingress: {:xdp, "veth0"}, egress: {:tcx, "veth0", :egress}]`)
+    * `{:cgroup, cgroup_path}`
+    * `{:systemd, unit_name}` (resolves unified cgroup v2 path)
+    * `{:pid, os_pid}` (resolves unified cgroup v2 path)
+    * `{:tracepoint, category, name}` or `{:tracepoint, category, name, opts}`
+    * A list of multiple targets (`[{:systemd, "a.service"}, {:systemd, "b.service"}]`),
+      starting a linked `Refract.Supervisor` with one isolated worker per target
+    * A keyword list or map of named hooks for one multi-hook module
+      (`[ingress: {:xdp, "veth0"}, egress: {:cgroup, "/sys/fs/cgroup/app"}]`),
+      starting one `Refract.Server` sharing a single kernel object and maps
   """
-  def attach(source, attach_spec, opts \\ []) when is_list(opts) do
+  def attach(source, attach_spec, opts) when is_list(opts) do
+    if Target.target_list?(attach_spec) do
+      attach_target_list(source, attach_spec, opts)
+    else
+      attach_single_server(source, attach_spec, opts)
+    end
+  end
+
+  @doc """
+  Detaches a running policy server or `Refract.Supervisor` cleanly.
+
+  Stops the target process (or supervisor tree in reverse child order),
+  immediately detaching every unpinned kernel `bpf_link`.
+  """
+  def detach(pid_or_name, reason \\ :normal) do
+    if BpfSupervisor.supervisor_process?(pid_or_name) do
+      BpfSupervisor.stop(pid_or_name, reason)
+    else
+      Server.stop(pid_or_name, reason)
+    end
+  end
+
+  defp attach_target_list(source, targets, opts) do
+    {sup_opts, worker_opts} = Keyword.split(opts, [:name, :strategy, :max_restarts, :max_seconds])
+
+    children =
+      Enum.map(targets, fn target ->
+        case source do
+          mod when is_atom(mod) ->
+            Code.ensure_loaded!(mod)
+
+            if function_exported?(mod, :__refract__, 1) do
+              {mod, Keyword.put(worker_opts, :target, target)}
+            else
+              raise ArgumentError, "module #{inspect(mod)} does not use Refract"
+            end
+
+          other ->
+            %{
+              id: {__MODULE__, target},
+              start: {__MODULE__, :attach, [other, target, worker_opts]},
+              type: :worker,
+              restart: :permanent,
+              shutdown: 5_000
+            }
+        end
+      end)
+
+    BpfSupervisor.start_link(children, sup_opts)
+  end
+
+  defp attach_single_server(source, attach_spec, opts) do
     source_opts =
       case source do
         mod when is_atom(mod) ->
@@ -332,6 +428,36 @@ defmodule Refract do
       {:ok, start_opts} -> Server.start_link(start_opts)
       {:error, _} = err -> err
     end
+  end
+
+  defp supervisor_children?([]), do: true
+
+  defp supervisor_children?(list) when is_list(list) do
+    Enum.all?(list, fn
+      %{id: _, start: _} ->
+        true
+
+      {mod, _arg} when is_atom(mod) ->
+        Code.ensure_loaded?(mod) and function_exported?(mod, :child_spec, 1)
+
+      {mod, _target, opts} when is_atom(mod) and is_list(opts) ->
+        Code.ensure_loaded?(mod) and function_exported?(mod, :child_spec, 1)
+
+      mod when is_atom(mod) ->
+        Code.ensure_loaded?(mod) and function_exported?(mod, :child_spec, 1)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp supervisor_opts?([]), do: true
+
+  defp supervisor_opts?(opts) when is_list(opts) do
+    Keyword.keyword?(opts) and
+      not Target.named_hooks?(opts) and
+      not Target.target_list?(opts) and
+      Enum.all?(opts, fn {k, _} -> k in [:name, :strategy, :max_restarts, :max_seconds] end)
   end
 
   defp put_attach_or_hooks(opts, hooks) when is_list(hooks) or is_map(hooks) do
@@ -392,8 +518,36 @@ defmodule Refract do
     Server.set_stats(server, false)
   end
 
+  defp summarize_op(%Op{op: :scope, args: args} = op) do
+    inner = args |> Map.get(:ops, []) |> Enum.map(&summarize_op/1)
+
+    %{
+      plug_id: op.plug_id,
+      plug: op.plug,
+      op: op.op,
+      args: Map.put(args, :ops, inner),
+      file: op.file,
+      line: op.line,
+      desc: op.desc
+    }
+  end
+
+  defp summarize_op(%Op{} = op) do
+    %{
+      plug_id: op.plug_id,
+      plug: op.plug,
+      op: op.op,
+      args: op.args,
+      file: op.file,
+      line: op.line,
+      desc: op.desc
+    }
+  end
+
   defp infer_referenced_maps(ops) do
-    Enum.flat_map(ops, fn %Op{op: op, args: args} ->
+    ops
+    |> IR.flatten_ops()
+    |> Enum.flat_map(fn %Op{op: op, args: args} ->
       cnt =
         case Map.get(args, :count) do
           id when is_atom(id) and not is_nil(id) -> [IR.counter_map(id)]

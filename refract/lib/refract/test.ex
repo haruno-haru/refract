@@ -130,6 +130,9 @@ defmodule Refract.Test do
   def decode_hook_action({:tcx, _dir}, 0xFFFF_FFFF), do: :next
   def decode_hook_action({:tcx, _dir}, n) when is_integer(n) and n >= 0, do: {:raw, n}
 
+  def decode_hook_action({:cgroup_skb, _dir}, retval),
+    do: TestRun.decode_cgroup_skb_action(retval)
+
   def decode_hook_action({:tracepoint, _target}, 0), do: :ok
   def decode_hook_action({:tracepoint, _target}, n) when is_integer(n) and n >= 0, do: {:raw, n}
 
@@ -176,9 +179,16 @@ defmodule Refract.Test do
          {:ok, %Program{} = prog} <- find_program(ir, hook_name),
          {:ok, %{object: obj}} <- Native.object_open_mem(elf, %{}) do
       try do
+        kernel_packet =
+          if match?({:cgroup_skb, _}, prog.hook) do
+            Packet.ensure_ethernet(packet_bin)
+          else
+            packet_bin
+          end
+
         with :ok <- load_with_diagnostics(obj, source_map, prog.c_name),
              :ok <- populate_kernel_maps(obj, ir, Keyword.get(opts, :maps, %{})),
-             {:ok, tr} <- TestRun.run(obj, prog.c_name, packet_bin, extract_test_run_opts(opts)),
+             {:ok, tr} <- TestRun.run(obj, prog.c_name, kernel_packet, extract_test_run_opts(opts)),
              {:ok, updated_maps, rb_drops} <- read_kernel_maps(obj, ir) do
           action = decode_hook_action(prog.hook, tr.retval)
 
@@ -509,7 +519,8 @@ defmodule Refract.Test do
       :sample_seq,
       :debug_trace,
       :debug_sample,
-      :sample
+      :sample,
+      :pid
     ])
     |> Map.new()
   end

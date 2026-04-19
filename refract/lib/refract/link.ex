@@ -5,6 +5,7 @@ defmodule Refract.Link do
   """
 
   alias Refract.Native
+  alias Refract.Target
 
   @doc """
   Attaches a loaded program according to an attach specification:
@@ -14,7 +15,11 @@ defmodule Refract.Link do
     * `{:xdp, ifname_or_index, opts}`
     * `{:tcx, ifname_or_index, :ingress | :egress}`
     * `{:tcx, ifname_or_index, :ingress | :egress, opts}`
+    * `{:cgroup, cgroup_path}`
+    * `{:systemd, unit_name}` (resolves unified cgroup v2 path)
+    * `{:pid, os_pid}` (resolves unified cgroup v2 path from `/proc/<pid>/cgroup`)
     * `{:tracepoint, category, name}`
+    * `{:tracepoint, category, name, opts}`
   """
   def attach(_object, _prog_name, :none), do: {:ok, nil}
 
@@ -36,7 +41,27 @@ defmodule Refract.Link do
     attach_tcx(object, prog_name, ifspec, direction, opts)
   end
 
+  def attach(object, prog_name, {:cgroup, cgroup_path}) when is_binary(cgroup_path) do
+    attach_cgroup(object, prog_name, cgroup_path)
+  end
+
+  def attach(object, prog_name, {:systemd, _unit} = target) do
+    with {:ok, {:cgroup, cgroup_path}} <- Target.resolve(target) do
+      attach_cgroup(object, prog_name, cgroup_path)
+    end
+  end
+
+  def attach(object, prog_name, {:pid, _os_pid} = target) do
+    with {:ok, {:cgroup, cgroup_path}} <- Target.resolve(target) do
+      attach_cgroup(object, prog_name, cgroup_path)
+    end
+  end
+
   def attach(object, prog_name, {:tracepoint, category, name}) do
+    attach_tracepoint(object, prog_name, category, name)
+  end
+
+  def attach(object, prog_name, {:tracepoint, category, name, opts}) when is_list(opts) do
     attach_tracepoint(object, prog_name, category, name)
   end
 
@@ -157,6 +182,19 @@ defmodule Refract.Link do
   def attach_tracepoint(object, prog_name, category, name)
       when is_binary(prog_name) and is_binary(category) and is_binary(name) do
     Native.attach_tracepoint(object, prog_name, category, name)
+  end
+
+  @doc """
+  Attaches a cgroup eBPF program (`cgroup_skb/ingress`, `cgroup_skb/egress`,
+  etc.) to a Linux cgroup v2 directory path via `bpf_program__attach_cgroup`.
+  """
+  def attach_cgroup(object, prog_name, cgroup_path)
+      when is_binary(prog_name) and is_binary(cgroup_path) do
+    if byte_size(cgroup_path) == 0 or :binary.match(cgroup_path, <<0>>) != :nomatch do
+      {:error, {:invalid_cgroup_path, cgroup_path}}
+    else
+      Native.attach_cgroup(object, prog_name, cgroup_path)
+    end
   end
 
   @doc """
