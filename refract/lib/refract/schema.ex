@@ -1,18 +1,22 @@
 defmodule Refract.Schema do
   @moduledoc """
   Single-source-of-truth schema compilation, packed binary codecs, endianness
-  conversion, and map geometry compatibility checks for eBPF maps and events.
+  conversion, and map geometry compatibility checks for eBPF maps, events, and
+  global variables.
 
-  All composite layouts (struct keyword lists and tuple keys) are strictly
-  packed with zero padding bytes so userspace encodings match little-endian
-  `bpfel` kernel layouts deterministically across macOS and Linux.
+      schema = Refract.Schema.compile!(enabled: :bool, comm: {:string, 16}, ports: {:array, :u16, 4})
+      bin = Refract.Schema.encode!(schema, %{enabled: true, comm: "nginx", ports: [80, 443]})
+      {:ok, %{enabled: true, comm: "nginx", ports: [80, 443, 0, 0]}} = Refract.Schema.decode(schema, bin)
 
   ## Supported Types
 
+    * Boolean: `:bool` (1B: `true` <-> `<<1>>`, `false` <-> `<<0>>`)
     * Little-endian integers: `:u8`, `:u16`, `:u32`, `:u64`, `:i8`, `:i16`, `:i32`, `:i64`
     * Network big-endian integers: `:be16`, `:be32`, `:be64`
     * Network primitives: `:ipv4` (4B), `:ipv6` (16B), `:mac` (6B), `:lpm_ipv4` (8B)
+    * Fixed NUL-terminated C strings: `{:string, n}` (`n >= 1`, max `n - 1` bytes)
     * Fixed byte arrays: `{:bytes, n}`
+    * Fixed-length typed arrays: `{:array, elem_type, n}` (`n >= 1`)
     * Packed composite structs: `[field_a: type_a, field_b: type_b, ...]`
     * Packed tuple keys: `{type_0, type_1, ...}`
   """
@@ -33,6 +37,7 @@ defmodule Refract.Schema do
             | :perf_event_array
             | :percpu_hash
             | :percpu_array
+            | :stack_trace
             | :lru_hash
             | :lru_percpu_hash
             | :lpm_trie
@@ -55,7 +60,8 @@ defmodule Refract.Schema do
   @type endian :: :little | :big | :raw
 
   @type primitive_type ::
-          :u8
+          :bool
+          | :u8
           | :u16
           | :u32
           | :u64
@@ -71,10 +77,12 @@ defmodule Refract.Schema do
           | :mac
           | :lpm_ipv4
           | {:bytes, pos_integer()}
+          | {:string, pos_integer()}
 
   @type spec ::
           :none
           | primitive_type()
+          | {:array, spec(), pos_integer()}
           | [{atom(), spec()}]
           | tuple()
 
@@ -88,7 +96,7 @@ defmodule Refract.Schema do
 
   @type t :: %__MODULE__{
           spec: spec(),
-          kind: :primitive | :struct | :tuple | :none,
+          kind: :primitive | :array | :struct | :tuple | :none,
           byte_size: non_neg_integer(),
           fields: [field_info()],
           fingerprint: <<_::256>>,
@@ -126,6 +134,7 @@ defmodule Refract.Schema do
     perf_event_array: 4,
     percpu_hash: 5,
     percpu_array: 6,
+    stack_trace: 7,
     lru_hash: 9,
     lru_percpu_hash: 10,
     lpm_trie: 11,
@@ -133,7 +142,7 @@ defmodule Refract.Schema do
   }
 
   @percpu_map_types [:percpu_array, :percpu_hash, :lru_percpu_hash]
-  @array_key_map_types [:array, :percpu_array, :prog_array, :perf_event_array]
+  @array_key_map_types [:array, :percpu_array, :prog_array, :perf_event_array, :stack_trace]
 
   # ==================== Compilation & Introspection ====================
 
@@ -154,6 +163,20 @@ defmodule Refract.Schema do
        byte_size: 0,
        fields: [],
        fingerprint: hash_schema(:none, 0, []),
+       children: %{}
+     }}
+  end
+
+  def compile(:bool) do
+    fields = [%{name: :value, type: :bool, offset: 0, size: 1, endian: :little}]
+
+    {:ok,
+     %__MODULE__{
+       spec: :bool,
+       kind: :primitive,
+       byte_size: 1,
+       fields: fields,
+       fingerprint: hash_schema(:primitive, 1, fields),
        children: %{}
      }}
   end
@@ -210,6 +233,64 @@ defmodule Refract.Schema do
 
   def compile({:bytes, n}) do
     {:error, {:invalid_bytes_length, n}}
+  end
+
+  def compile({:string, n}) when is_integer(n) and n > 0 do
+    spec = {:string, n}
+    fields = [%{name: :value, type: spec, offset: 0, size: n, endian: :raw}]
+
+    {:ok,
+     %__MODULE__{
+       spec: spec,
+       kind: :primitive,
+       byte_size: n,
+       fields: fields,
+       fingerprint: hash_schema(:primitive, n, fields),
+       children: %{}
+     }}
+  end
+
+  def compile({:string, n}) do
+    {:error, {:invalid_string_length, n}}
+  end
+
+  def compile({:array, :none, _n}) do
+    {:error, {:invalid_array_element, :none}}
+  end
+
+  def compile({:array, elem_type, n}) when is_integer(n) and n > 0 do
+    case compile(elem_type) do
+      {:ok, elem_schema} ->
+        spec = {:array, elem_schema.spec, n}
+        total_size = elem_schema.byte_size * n
+
+        fields = [
+          %{
+            name: :elem,
+            type: elem_schema.spec,
+            offset: 0,
+            size: elem_schema.byte_size,
+            endian: field_endian(elem_schema)
+          }
+        ]
+
+        {:ok,
+         %__MODULE__{
+           spec: spec,
+           kind: :array,
+           byte_size: total_size,
+           fields: fields,
+           fingerprint: hash_schema(:array, total_size, [%{name: :array, type: spec, offset: 0, size: total_size, endian: :raw}]),
+           children: %{elem: elem_schema}
+         }}
+
+      {:error, reason} ->
+        {:error, {:invalid_array_element, reason}}
+    end
+  end
+
+  def compile({:array, _elem_type, n}) do
+    {:error, {:invalid_array_length, n}}
   end
 
   def compile([]) do
@@ -715,6 +796,37 @@ defmodule Refract.Schema do
   defp field_endian(%__MODULE__{kind: :primitive, fields: [%{endian: endian}]}), do: endian
   defp field_endian(%__MODULE__{}), do: :raw
 
+  defp do_field_offset(%__MODULE__{kind: :array, spec: {:array, elem_spec, n}, children: %{elem: elem}}, [idx | tail], base_off)
+       when is_integer(idx) and idx >= 0 and idx < n do
+    off = base_off + idx * elem.byte_size
+
+    if tail == [] do
+      {:ok, %{name: idx, type: elem_spec, offset: off, size: elem.byte_size, endian: field_endian(elem)}}
+    else
+      do_field_offset(elem, tail, off)
+    end
+  end
+
+  defp do_field_offset(%__MODULE__{kind: :array}, [idx | _tail], _base_off) do
+    {:error, {:unknown_field, idx}}
+  end
+
+  defp do_field_offset(%__MODULE__{kind: :array, spec: {:array, elem_spec, n}, children: %{elem: elem}}, idx, base_off)
+       when is_integer(idx) and idx >= 0 and idx < n do
+    {:ok,
+     %{
+       name: idx,
+       type: elem_spec,
+       offset: base_off + idx * elem.byte_size,
+       size: elem.byte_size,
+       endian: field_endian(elem)
+     }}
+  end
+
+  defp do_field_offset(%__MODULE__{kind: :array}, idx, _base_off) do
+    {:error, {:unknown_field, idx}}
+  end
+
   defp do_field_offset(%__MODULE__{fields: fields, children: children}, [head | tail], base_off) do
     case Enum.find(fields, fn f -> f.name == head end) do
       nil ->
@@ -752,6 +864,38 @@ defmodule Refract.Schema do
 
   defp do_encode(%__MODULE__{kind: :primitive, spec: spec}, value, opts) do
     encode_primitive(spec, value, opts)
+  end
+
+  defp do_encode(%__MODULE__{kind: :array, spec: {:array, _elem_spec, n} = spec, children: %{elem: elem}}, value, opts) do
+    cond do
+      not is_list(value) ->
+        {:error, {:invalid_array_value, spec, value}}
+
+      length(value) > n ->
+        {:error, {:array_too_long, length(value), n}}
+
+      true ->
+        value
+        |> Enum.with_index()
+        |> Enum.reduce_while({:ok, []}, fn {elem_val, idx}, {:ok, acc} ->
+          case do_encode(elem, elem_val, opts) do
+            {:ok, bin} ->
+              {:cont, {:ok, [bin | acc]}}
+
+            {:error, reason} ->
+              {:halt, {:error, {:array_element_encode_error, idx, reason}}}
+          end
+        end)
+        |> case do
+          {:ok, bins} ->
+            pad_slots = n - length(value)
+            pad_bin = if pad_slots > 0, do: :binary.copy(<<0>>, pad_slots * elem.byte_size), else: <<>>
+            {:ok, IO.iodata_to_binary([Enum.reverse(bins), pad_bin])}
+
+          {:error, _} = err ->
+            err
+        end
+    end
   end
 
   defp do_encode(%__MODULE__{kind: :struct, fields: fields, children: children}, value, opts) do
@@ -863,6 +1007,10 @@ defmodule Refract.Schema do
     end
   end
 
+  defp encode_primitive(:bool, true, _opts), do: {:ok, <<1>>}
+  defp encode_primitive(:bool, false, _opts), do: {:ok, <<0>>}
+  defp encode_primitive(:bool, other, _opts), do: {:error, {:invalid_value, :bool, other}}
+
   defp encode_primitive(:u8, v, _opts), do: encode_int(:u8, v, 0, 0xFF, &<<&1::unsigned-8>>)
 
   defp encode_primitive(:u16, v, _opts),
@@ -922,6 +1070,26 @@ defmodule Refract.Schema do
       end
     else
       {:error, {:invalid_value, {:bytes, n}, value}}
+    end
+  end
+
+  defp encode_primitive({:string, n}, value, _opts) do
+    if is_binary(value) do
+      len = Kernel.byte_size(value)
+      max_len = n - 1
+
+      cond do
+        :binary.match(value, <<0>>) != :nomatch ->
+          {:error, :embedded_nul}
+
+        len > max_len ->
+          {:error, {:string_too_long, len, max_len}}
+
+        true ->
+          {:ok, value <> :binary.copy(<<0>>, n - len)}
+      end
+    else
+      {:error, {:invalid_value, {:string, n}, value}}
     end
   end
 
@@ -1128,6 +1296,24 @@ defmodule Refract.Schema do
     decode_primitive(spec, bin)
   end
 
+  defp do_decode(%__MODULE__{kind: :array, spec: {:array, _elem_spec, n}, children: %{elem: elem}}, bin) do
+    elem_size = elem.byte_size
+
+    0..(n - 1)
+    |> Enum.reduce_while({:ok, []}, fn idx, {:ok, acc} ->
+      slice = binary_part(bin, idx * elem_size, elem_size)
+
+      case do_decode(elem, slice) do
+        {:ok, val} -> {:cont, {:ok, [val | acc]}}
+        {:error, reason} -> {:halt, {:error, {:array_element_decode_error, idx, reason}}}
+      end
+    end)
+    |> case do
+      {:ok, vals} -> {:ok, Enum.reverse(vals)}
+      {:error, _} = err -> err
+    end
+  end
+
   defp do_decode(%__MODULE__{kind: :struct, fields: fields, children: children}, bin) do
     fields
     |> Enum.reduce_while({:ok, %{}}, fn field, {:ok, acc} ->
@@ -1157,6 +1343,9 @@ defmodule Refract.Schema do
       {:error, _} = err -> err
     end
   end
+
+  defp decode_primitive(:bool, <<0>>), do: {:ok, false}
+  defp decode_primitive(:bool, <<_nonzero>>), do: {:ok, true}
 
   defp decode_primitive(:u8, <<v::unsigned-8>>), do: {:ok, v}
   defp decode_primitive(:u16, <<v::little-unsigned-16>>), do: {:ok, v}
@@ -1190,6 +1379,13 @@ defmodule Refract.Schema do
   end
 
   defp decode_primitive({:bytes, _n}, bin), do: {:ok, bin}
+
+  defp decode_primitive({:string, _n}, bin) do
+    case :binary.match(bin, <<0>>) do
+      {pos, 1} -> {:ok, binary_part(bin, 0, pos)}
+      :nomatch -> {:ok, bin}
+    end
+  end
 
   # ==================== MapSpec Validation & Diff Helpers ====================
 
@@ -1413,6 +1609,14 @@ defmodule Refract.Schema do
 
   defp encode_canonical_spec({:bytes, n}) do
     ["B", <<n::little-unsigned-32>>]
+  end
+
+  defp encode_canonical_spec({:string, n}) do
+    ["C", <<n::little-unsigned-32>>]
+  end
+
+  defp encode_canonical_spec({:array, elem_spec, n}) do
+    ["A", <<n::little-unsigned-32>>, encode_canonical_spec(elem_spec)]
   end
 
   defp encode_canonical_spec(fields) when is_list(fields) do

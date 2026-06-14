@@ -34,9 +34,12 @@ defmodule Refract do
   alias Refract.Diagnostics
   alias Refract.Disasm
   alias Refract.DSL
+  alias Refract.Globals
   alias Refract.IR
   alias Refract.IR.Op
   alias Refract.IR.Program
+  alias Refract.Link
+  alias Refract.Map, as: BpfMap
   alias Refract.Native
   alias Refract.Plug, as: BpfPlug
   alias Refract.Probe
@@ -256,6 +259,124 @@ defmodule Refract do
   def test_run(module_or_ir, hook_name, packet_bin, opts) when is_binary(packet_bin) do
     BpfTest.run(module_or_ir, hook_name, packet_bin, opts)
   end
+
+  @doc """
+  Reads and decodes a BTF-described global variable from a loaded object or
+  running `Refract.Server`.
+
+      {:ok, true} = Refract.get_global(srv, :enabled)
+  """
+  def get_global(object, name) when is_reference(object), do: Globals.get_global(object, name)
+  def get_global(server, name), do: Server.get_global(server, name)
+
+  @doc """
+  Reads and decodes all BTF-described global variables from a loaded object or
+  running `Refract.Server`.
+
+      {:ok, %{"enabled" => true}} = Refract.get_globals(srv)
+  """
+  def get_globals(object) when is_reference(object), do: Globals.get_globals(object)
+  def get_globals(server), do: Server.get_globals(server)
+
+  @doc """
+  Updates a mutable (`.data` or `.bss`) global variable on a loaded object or
+  running `Refract.Server`. Rejects `.rodata` writes with
+  `{:error, {:readonly_global, name, hint}}`.
+
+      :ok = Refract.put_global(srv, :enabled, false)
+  """
+  def put_global(object, name, value) when is_reference(object),
+    do: Globals.put_global(object, name, value)
+
+  def put_global(server, name, value),
+    do: Server.put_global(server, name, value)
+
+  @doc """
+  Inserts a program into a `BPF_MAP_TYPE_PROG_ARRAY` slot on an object or
+  running `Refract.Server`.
+
+      :ok = Refract.map_put_prog(srv, "jump_table", 0, "tail_handler")
+  """
+  def map_put_prog(object, map_name, slot, prog_ref) when is_reference(object),
+    do: BpfMap.put_prog(object, to_string(map_name), slot, prog_ref)
+
+  def map_put_prog(server, map_name, slot, prog_ref),
+    do: Server.map_put_prog(server, map_name, slot, prog_ref)
+
+  @doc """
+  Deletes a program entry from a `BPF_MAP_TYPE_PROG_ARRAY` slot.
+
+      :ok = Refract.map_delete_prog(srv, "jump_table", 0)
+  """
+  def map_delete_prog(object, map_name, slot) when is_reference(object),
+    do: BpfMap.delete_prog(object, to_string(map_name), slot)
+
+  def map_delete_prog(server, map_name, slot),
+    do: Server.map_delete_prog(server, map_name, slot)
+
+  @doc """
+  Reads the kernel program ID stored in a `BPF_MAP_TYPE_PROG_ARRAY` slot.
+
+      {:ok, prog_id} = Refract.map_lookup_prog_id(srv, "jump_table", 0)
+  """
+  def map_lookup_prog_id(object, map_name, slot) when is_reference(object),
+    do: BpfMap.lookup_prog_id(object, to_string(map_name), slot)
+
+  def map_lookup_prog_id(server, map_name, slot),
+    do: Server.map_lookup_prog_id(server, map_name, slot)
+
+  @doc """
+  Inserts an exact (`"evil.example.com"`) or wildcard (`"*.blocked.org"`) FQDN
+  rule into a reversed-FQDN `LPM_TRIE` map.
+
+      :ok = Refract.map_put_domain(srv, "blocked_domains", "*.blocked.org")
+  """
+  def map_put_domain(target, map_name, domain, val \\ <<1::little-32>>, flags \\ :any)
+
+  def map_put_domain(object, map_name, domain, val, flags) when is_reference(object),
+    do: BpfMap.put_domain(object, to_string(map_name), domain, val, flags)
+
+  def map_put_domain(server, map_name, domain, val, flags),
+    do: Server.map_put_domain(server, map_name, domain, val, flags)
+
+  @doc """
+  Deletes an exact or wildcard FQDN rule from a reversed-FQDN `LPM_TRIE` map.
+
+      :ok = Refract.map_delete_domain(srv, "blocked_domains", "*.blocked.org")
+  """
+  def map_delete_domain(object, map_name, domain) when is_reference(object),
+    do: BpfMap.delete_domain(object, to_string(map_name), domain)
+
+  def map_delete_domain(server, map_name, domain),
+    do: Server.map_delete_domain(server, map_name, domain)
+
+  @doc """
+  Returns the loaded kernel program file descriptor for an object or running
+  `Refract.Server`.
+
+      {:ok, fd} = Refract.prog_fd(srv, "xdp_main")
+  """
+  def prog_fd(object_or_server, prog_or_hook \\ nil)
+
+  def prog_fd(object, prog_name) when is_reference(object) and is_binary(prog_name),
+    do: Native.prog_fd(object, prog_name)
+
+  def prog_fd(server, prog_or_hook),
+    do: Server.prog_fd(server, prog_or_hook)
+
+  @doc """
+  Reads output from an attached BPF iterator link (`iter/`) via
+  `bpf_iter_create`.
+
+      {:ok, data} = Refract.read_iter(srv, max_bytes: 1_048_576)
+  """
+  def read_iter(link_or_server, opts \\ [])
+
+  def read_iter(link, opts) when is_reference(link) and is_list(opts),
+    do: Link.read_iter(link, opts)
+
+  def read_iter(server, opts) when is_list(opts),
+    do: Server.read_iter(server, opts)
 
   @doc """
   Dumps kernel `xlated` and `jited` bytecode for a loaded eBPF object and
@@ -561,10 +682,15 @@ defmodule Refract do
         end
 
       bl =
-        if op == :blocklist_lookup and is_atom(args.map) do
-          [IR.blocklist_map(args.map, type: :lpm_ipv4)]
-        else
-          []
+        cond do
+          op == :blocklist_lookup and is_atom(args.map) ->
+            [IR.blocklist_map(args.map, type: :lpm_ipv4)]
+
+          op == :tls_sni and is_atom(args.map) ->
+            [IR.blocklist_map(args.map, type: :lpm_domain)]
+
+          true ->
+            []
         end
 
       cnt ++ rb ++ bl

@@ -21,6 +21,8 @@ defmodule Refract.Compiler.Pure do
   (`compile_ir/1`, `compile_ir/2`, `compile_ir!/1`, `compile_ir!/2`).
   """
 
+  @behaviour Refract.Compiler
+
   import Bitwise
 
   alias Refract.IR
@@ -64,6 +66,7 @@ defmodule Refract.Compiler.Pure do
   # Linux UAPI packet context field offsets (<uapi/linux/bpf.h>)
   @xdp_data_off 0
   @xdp_data_end_off 4
+  @skb_len_off 0
   @skb_data_off 76
   @skb_data_end_off 80
 
@@ -80,10 +83,22 @@ defmodule Refract.Compiler.Pure do
   # [-16 .. -13]: ipv4_dst (4B big-endian wire bytes)
   # [-18 .. -17]: l4_sport (2B big-endian wire bytes)
   # [-20 .. -19]: l4_dport (2B big-endian wire bytes)
+  # [-24 .. -21]: saved parser flags (r9) during scratch-map operations
   @slot_ipv4_src -12
   @slot_ipv4_dst -16
   @slot_l4_sport -18
   @slot_l4_dport -20
+  @slot_saved_flags -24
+
+  # TLS SNI per-CPU scratch layout (2304 bytes in "__refract_sni_scratch")
+  @sni_lpm_prefix_off 0
+  @sni_lpm_data_off 4
+  @sni_flow_key_off 260
+  @sni_flow_val_off 272
+  @sni_trunc_off 276
+  @sni_tmp_off 280
+  @sni_buf_off 288
+  @sni_max_copy 1536
 
   # Map type IDs from <linux/bpf.h>
   @map_types %{
@@ -105,6 +120,7 @@ defmodule Refract.Compiler.Pure do
     map_delete_elem: 3,
     ktime_get_ns: 5,
     get_current_pid_tgid: 14,
+    skb_load_bytes: 26,
     ringbuf_reserve: 131,
     ringbuf_submit: 132,
     ringbuf_discard: 133
@@ -181,6 +197,7 @@ defmodule Refract.Compiler.Pure do
 
   Returns `{:ok, %{elf: bin, ir: ir, source_map: map, insn_counts: map, stack_bytes: map, elapsed_us: int}}`.
   """
+  @impl Refract.Compiler
   def compile_ir(%IR.Module{} = ir_module, opts \\ []) when is_list(opts) do
     t0 = System.monotonic_time(:microsecond)
     debug_trace = Keyword.get(opts, :debug_trace, Map.get(ir_module.meta, :debug_trace, false))
@@ -796,6 +813,478 @@ defmodule Refract.Compiler.Pure do
         hit_side_effects ++
         emit_return(st.prog.hook, action) ++
         [{:label, cont_lbl}] ++
+        cont_dbg
+
+    {insns, st}
+  end
+
+  defp lower_op(%Op{op: :tls_sni, args: args} = op, st) do
+    domains_map = fetch_map!(st, args.map).name
+    scratch_map = IR.sni_scratch_map_name()
+    flows_map = IR.sni_flows_map_name()
+    mode = Map.get(args, :mode, :blocklist)
+    ech_action = Map.get(args, :ech_action, :pass)
+    split_action = Map.get(args, :split_action, :pass)
+    max_ext = Map.get(args, :max_extensions, 16)
+    l3_off = if match?({:cgroup_skb, _}, st.prog.hook), do: 0, else: 14
+    {data_off, data_end_off} = ctx_offsets(st.prog.hook)
+
+    {skip_lbl, st} = fresh_label(st, :sni_skip)
+    {restore_cont_lbl, st} = fresh_label(st, :sni_restore_cont)
+    {not_syn_lbl, st} = fresh_label(st, :sni_not_syn)
+    {cache_miss_lbl, st} = fresh_label(st, :sni_cache_miss)
+    {len_clamped_lbl, st} = fresh_label(st, :sni_len_clamped)
+    {ext_hdr_missing_lbl, st} = fresh_label(st, :sni_ext_hdr_missing)
+    {ext_trunc_lbl, st} = fresh_label(st, :sni_ext_trunc)
+    {ext_scan_lbl, st} = fresh_label(st, :sni_ext_scan)
+    {ext_end_lbl, st} = fresh_label(st, :sni_ext_end)
+    {found_sni_lbl, st} = fresh_label(st, :sni_found)
+    {no_trailing_dot_lbl, st} = fresh_label(st, :sni_no_dot)
+    {rev_loop_lbl, st} = fresh_label(st, :sni_rev_loop)
+    {ech_lbl, st} = fresh_label(st, :sni_ech)
+    {split_lbl, st} = fresh_label(st, :sni_split)
+    {no_sni_lbl, st} = fresh_label(st, :sni_none)
+    {allow_cache_lbl, st} = fresh_label(st, :sni_allow_cache)
+    {block_cache_lbl, st} = fresh_label(st, :sni_block_cache)
+    {block_cached_lbl, st} = fresh_label(st, :sni_block_cached)
+
+    {hit_side_effects, st} = emit_match_side_effects(op, args, :drop, st)
+    {cont_dbg, st} = maybe_emit_debug_trace(op, :cont, st)
+
+    {split_alert_insns, st} =
+      if split_action == :alert and Map.get(args, :emit) != nil do
+        stream_def = fetch_map!(st, args.emit)
+        emit_ringbuf_record(stream_def.name, op.plug_id, :pass, st)
+      else
+        {[], st}
+      end
+
+    l3_add = if l3_off > 0, do: [{:add64, :r7, l3_off}], else: []
+
+    {ext_iters, st} =
+      Enum.reduce(1..max_ext, {[], st}, fn _, {acc, st_acc} ->
+        if ech_action == :drop do
+          {next_ext_lbl, st_acc} = fresh_label(st_acc, :sni_next_ext)
+
+          chunk = [
+            {:jgt64, :r7, @sni_max_copy - 4, ext_end_lbl},
+            {:mov64, :r1, :r7},
+            {:add64, :r1, 4},
+            {:jgt64, :r1, :r8, ext_end_lbl},
+            {:mov64, :r2, :r9},
+            {:add64, :r2, @sni_buf_off},
+            {:add64, :r2, :r7},
+            {:ldx_mem, :b, :r3, :r2, 0},
+            {:lsh64, :r3, 8},
+            {:ldx_mem, :b, :r4, :r2, 1},
+            {:or64, :r3, :r4},
+            {:ldx_mem, :b, :r4, :r2, 2},
+            {:lsh64, :r4, 8},
+            {:ldx_mem, :b, :r5, :r2, 3},
+            {:or64, :r4, :r5},
+            {:add64, :r7, 4},
+            {:jeq64, :r3, 0xFE0D, ech_lbl},
+            {:jne64, :r3, 0x0000, next_ext_lbl},
+            {:stx_mem, :w, :r9, :r7, @sni_tmp_off},
+            {:label, next_ext_lbl},
+            {:add64, :r7, :r4},
+            {:jge64, :r7, :r8, ext_end_lbl}
+          ]
+
+          {[chunk | acc], st_acc}
+        else
+          chunk = [
+            {:jgt64, :r7, @sni_max_copy - 4, ext_end_lbl},
+            {:mov64, :r1, :r7},
+            {:add64, :r1, 4},
+            {:jgt64, :r1, :r8, ext_end_lbl},
+            {:mov64, :r2, :r9},
+            {:add64, :r2, @sni_buf_off},
+            {:add64, :r2, :r7},
+            {:ldx_mem, :b, :r3, :r2, 0},
+            {:lsh64, :r3, 8},
+            {:ldx_mem, :b, :r4, :r2, 1},
+            {:or64, :r3, :r4},
+            {:ldx_mem, :b, :r4, :r2, 2},
+            {:lsh64, :r4, 8},
+            {:ldx_mem, :b, :r5, :r2, 3},
+            {:or64, :r4, :r5},
+            {:add64, :r7, 4},
+            {:jeq64, :r3, 0xFE0D, ech_lbl},
+            {:jeq64, :r3, 0x0000, found_sni_lbl},
+            {:add64, :r7, :r4},
+            {:jge64, :r7, :r8, ext_end_lbl}
+          ]
+
+          {[chunk | acc], st_acc}
+        end
+      end)
+
+    ext_iters_flat = ext_iters |> Enum.reverse() |> List.flatten()
+
+    saved_sni_init =
+      if ech_action == :drop do
+        [{:st_mem, :w, :r9, @sni_tmp_off, 0}]
+      else
+        []
+      end
+
+    ext_end_check =
+      if ech_action == :drop do
+        [
+          {:ldx_mem, :w, :r7, :r9, @sni_tmp_off},
+          {:jne64, :r7, 0, found_sni_lbl}
+        ]
+      else
+        []
+      end
+
+    lpm_branch =
+      case mode do
+        :blocklist ->
+          [
+            {:jne64, :r0, 0, block_cache_lbl},
+            {:ja, allow_cache_lbl}
+          ]
+
+        :allowlist ->
+          [
+            {:jne64, :r0, 0, allow_cache_lbl},
+            {:ja, block_cache_lbl}
+          ]
+      end
+
+    ech_branch =
+      case ech_action do
+        :drop -> [{:ja, block_cache_lbl}]
+        :pass -> [{:ja, allow_cache_lbl}]
+      end
+
+    no_sni_branch =
+      case mode do
+        :allowlist -> [{:ja, block_cache_lbl}]
+        :blocklist -> [{:ja, allow_cache_lbl}]
+      end
+
+    split_branch =
+      case split_action do
+        :drop ->
+          [{:ja, block_cache_lbl}]
+
+        :pass ->
+          [{:ja, restore_cont_lbl}]
+
+        :alert ->
+          [
+            {:ldx_mem, :w, :r9, :r10, @slot_saved_flags},
+            {:ldx_mem, :w, :r7, :r6, data_off},
+            {:ldx_mem, :w, :r8, :r6, data_end_off}
+          ] ++ split_alert_insns ++ [{:ja, skip_lbl}]
+      end
+
+    insns =
+      [
+        src_marker(op),
+        # Fast-path guard: IPv4 + TCP only
+        {:mov64, :r1, :r9},
+        {:and64, :r1, @flag_l4_ok},
+        {:jeq64, :r1, 0, skip_lbl},
+        {:mov64, :r1, :r9},
+        {:rsh64, :r1, 8},
+        {:and64, :r1, 0xFF},
+        {:jne64, :r1, 6, skip_lbl},
+        # Lookup per-CPU scratch buffer and save parser flags in stack slot
+        {:st_mem, :w, :r10, -4, 0},
+        {:mov64, :r2, :r10},
+        {:add64, :r2, -4},
+        {:ld_map_fd, :r1, scratch_map},
+        {:call, :map_lookup_elem},
+        {:jeq64, :r0, 0, skip_lbl},
+        {:stx_mem, :w, :r10, :r9, @slot_saved_flags},
+        {:mov64, :r9, :r0},
+        # Build 12B 5-tuple flow key in scratch[260..271]
+        {:ldx_mem, :w, :r1, :r10, @slot_ipv4_src},
+        {:stx_mem, :w, :r9, :r1, @sni_flow_key_off},
+        {:ldx_mem, :w, :r1, :r10, @slot_ipv4_dst},
+        {:stx_mem, :w, :r9, :r1, @sni_flow_key_off + 4},
+        {:ldx_mem, :h, :r1, :r10, @slot_l4_sport},
+        {:stx_mem, :h, :r9, :r1, @sni_flow_key_off + 8},
+        {:ldx_mem, :h, :r1, :r10, @slot_l4_dport},
+        {:stx_mem, :h, :r9, :r1, @sni_flow_key_off + 10},
+        # Load IPv4 ver_ihl to locate TCP header safely across paged skbs
+        {:mov64, :r1, :r6},
+        {:mov64, :r2, l3_off},
+        {:mov64, :r3, :r9},
+        {:add64, :r3, @sni_tmp_off},
+        {:mov64, :r4, 1},
+        {:call, :skb_load_bytes},
+        {:jne64, :r0, 0, restore_cont_lbl},
+        {:ldx_mem, :b, :r7, :r9, @sni_tmp_off},
+        {:and64, :r7, 0x0F},
+        {:jlt64, :r7, 5, restore_cont_lbl},
+        {:lsh64, :r7, 2}
+      ] ++
+        l3_add ++
+        [
+          # Load TCP doff (byte 12) + flags (byte 13)
+          {:mov64, :r1, :r6},
+          {:mov64, :r2, :r7},
+          {:add64, :r2, 12},
+          {:mov64, :r3, :r9},
+          {:add64, :r3, @sni_tmp_off},
+          {:mov64, :r4, 2},
+          {:call, :skb_load_bytes},
+          {:jne64, :r0, 0, restore_cont_lbl},
+          {:ldx_mem, :b, :r1, :r9, @sni_tmp_off + 1},
+          {:and64, :r1, 0x02},
+          {:jeq64, :r1, 0, not_syn_lbl},
+          # TCP SYN resets any stale cached verdict for this 5-tuple
+          {:ld_map_fd, :r1, flows_map},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_flow_key_off},
+          {:call, :map_delete_elem},
+          {:ja, restore_cont_lbl},
+          {:label, not_syn_lbl},
+          # Check 5-tuple LRU_HASH flow cache (1 = allow, 2 = block)
+          {:ld_map_fd, :r1, flows_map},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_flow_key_off},
+          {:call, :map_lookup_elem},
+          {:jeq64, :r0, 0, cache_miss_lbl},
+          {:ldx_mem, :w, :r1, :r0, 0},
+          {:jeq64, :r1, 2, block_cached_lbl},
+          {:ja, restore_cont_lbl},
+          {:label, cache_miss_lbl},
+          # Compute payload offset and clamp copy_len to [6, 1536]
+          {:ldx_mem, :b, :r1, :r9, @sni_tmp_off},
+          {:rsh64, :r1, 4},
+          {:jlt64, :r1, 5, restore_cont_lbl},
+          {:lsh64, :r1, 2},
+          {:add64, :r7, :r1},
+          {:ldx_mem, :w, :r8, :r6, @skb_len_off},
+          {:jle64, :r8, :r7, restore_cont_lbl},
+          {:sub64, :r8, :r7},
+          {:jlt64, :r8, 6, restore_cont_lbl},
+          {:jle64, :r8, @sni_max_copy, len_clamped_lbl},
+          {:mov64, :r8, @sni_max_copy},
+          {:label, len_clamped_lbl},
+          {:mov64, :r1, :r6},
+          {:mov64, :r2, :r7},
+          {:mov64, :r3, :r9},
+          {:add64, :r3, @sni_buf_off},
+          {:mov64, :r4, :r8},
+          {:call, :skb_load_bytes},
+          {:jne64, :r0, 0, restore_cont_lbl},
+          # Match TLS Handshake (0x16), version 0x0300..0x0304, ClientHello (0x01)
+          {:ldx_mem, :b, :r1, :r9, @sni_buf_off + 0},
+          {:jne64, :r1, 0x16, restore_cont_lbl},
+          {:ldx_mem, :b, :r1, :r9, @sni_buf_off + 1},
+          {:jne64, :r1, 0x03, restore_cont_lbl},
+          {:ldx_mem, :b, :r1, :r9, @sni_buf_off + 2},
+          {:jgt64, :r1, 0x04, restore_cont_lbl},
+          {:ldx_mem, :b, :r1, :r9, @sni_buf_off + 5},
+          {:jne64, :r1, 0x01, restore_cont_lbl},
+          {:jlt64, :r8, 44, split_lbl},
+          # SessionID: pos = 44 + session_id_len
+          {:ldx_mem, :b, :r7, :r9, @sni_buf_off + 43},
+          {:add64, :r7, 44},
+          # CipherSuites: 2B BE length + bytes
+          {:jgt64, :r7, @sni_max_copy - 2, split_lbl},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, 2},
+          {:jgt64, :r1, :r8, split_lbl},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_buf_off},
+          {:add64, :r2, :r7},
+          {:ldx_mem, :b, :r3, :r2, 0},
+          {:lsh64, :r3, 8},
+          {:ldx_mem, :b, :r4, :r2, 1},
+          {:or64, :r3, :r4},
+          {:add64, :r7, 2},
+          {:add64, :r7, :r3},
+          {:jgt64, :r7, @sni_max_copy - 1, split_lbl},
+          # CompressionMethods: 1B length + bytes
+          {:mov64, :r1, :r7},
+          {:add64, :r1, 1},
+          {:jgt64, :r1, :r8, split_lbl},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_buf_off},
+          {:add64, :r2, :r7},
+          {:ldx_mem, :b, :r3, :r2, 0},
+          {:add64, :r7, 1},
+          {:add64, :r7, :r3},
+          # Extensions total length (2B BE)
+          {:jgt64, :r7, @sni_max_copy - 2, ext_hdr_missing_lbl},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, 2},
+          {:jgt64, :r1, :r8, ext_hdr_missing_lbl},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_buf_off},
+          {:add64, :r2, :r7},
+          {:ldx_mem, :b, :r3, :r2, 0},
+          {:lsh64, :r3, 8},
+          {:ldx_mem, :b, :r4, :r2, 1},
+          {:or64, :r3, :r4},
+          {:add64, :r7, 2},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, :r3},
+          {:jgt64, :r1, :r8, ext_trunc_lbl},
+          {:st_mem, :w, :r9, @sni_trunc_off, 0},
+          {:mov64, :r8, :r1},
+          {:ja, ext_scan_lbl},
+          {:label, ext_trunc_lbl},
+          {:st_mem, :w, :r9, @sni_trunc_off, 1},
+          {:ja, ext_scan_lbl},
+          {:label, ext_hdr_missing_lbl},
+          {:ldx_mem, :b, :r1, :r9, @sni_buf_off + 3},
+          {:lsh64, :r1, 8},
+          {:ldx_mem, :b, :r2, :r9, @sni_buf_off + 4},
+          {:or64, :r1, :r2},
+          {:add64, :r1, 5},
+          {:jlt64, :r8, :r1, split_lbl},
+          {:ja, no_sni_lbl},
+          {:label, ext_scan_lbl}
+        ] ++
+        saved_sni_init ++
+        ext_iters_flat ++
+        [
+          {:label, ext_end_lbl}
+        ] ++
+        ext_end_check ++
+        [
+          {:ldx_mem, :w, :r1, :r9, @sni_trunc_off},
+          {:jne64, :r1, 0, split_lbl},
+          {:ja, no_sni_lbl},
+          # Shared SNI extraction + branchless lowercase reverse + LPM_TRIE lookup
+          {:label, found_sni_lbl},
+          {:jgt64, :r7, @sni_max_copy - 5, split_lbl},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, 5},
+          {:jgt64, :r1, :r8, split_lbl},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_buf_off},
+          {:add64, :r2, :r7},
+          {:ldx_mem, :b, :r3, :r2, 2},
+          {:jne64, :r3, 0, no_sni_lbl},
+          {:ldx_mem, :b, :r4, :r2, 3},
+          {:lsh64, :r4, 8},
+          {:ldx_mem, :b, :r5, :r2, 4},
+          {:or64, :r4, :r5},
+          {:jeq64, :r4, 0, no_sni_lbl},
+          {:jgt64, :r4, 253, no_sni_lbl},
+          {:add64, :r7, 5},
+          {:mov64, :r1, :r7},
+          {:add64, :r1, :r4},
+          {:jgt64, :r1, :r8, split_lbl},
+          {:jgt64, :r7, @sni_max_copy - 1, split_lbl},
+          # Strip optional trailing '.' (RFC 6066 / FQDN)
+          {:mov64, :r1, :r7},
+          {:add64, :r1, :r4},
+          {:sub64, :r1, 1},
+          {:jgt64, :r1, @sni_max_copy - 1, split_lbl},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_buf_off},
+          {:add64, :r2, :r1},
+          {:ldx_mem, :b, :r3, :r2, 0},
+          {:jne64, :r3, ?., no_trailing_dot_lbl},
+          {:sub64, :r4, 1},
+          {:jeq64, :r4, 0, no_sni_lbl},
+          {:label, no_trailing_dot_lbl},
+          {:mov64, :r8, :r4},
+          {:jgt64, :r8, 253, no_sni_lbl},
+          # Single bounded loop: reverse + branchless ASCII lowercase into scratch[4..4+sni_len-1]
+          {:mov64, :r5, 0},
+          {:label, rev_loop_lbl},
+          {:mov64, :r3, :r8},
+          {:sub64, :r3, 1},
+          {:sub64, :r3, :r5},
+          {:and64, :r3, 0xFF},
+          {:mov64, :r4, :r7},
+          {:add64, :r4, :r3},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_buf_off},
+          {:add64, :r2, :r4},
+          {:ldx_mem, :b, :r0, :r2, 0},
+          {:mov64, :r1, :r0},
+          {:sub64, :r1, 65},
+          {:mov64, :r2, 90},
+          {:sub64, :r2, :r0},
+          {:or64, :r1, :r2},
+          {:xor64, :r1, -1},
+          {:rsh64, :r1, 63},
+          {:lsh64, :r1, 5},
+          {:or64, :r0, :r1},
+          {:mov64, :r3, :r5},
+          {:and64, :r3, 0xFF},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_lpm_data_off},
+          {:add64, :r2, :r3},
+          {:stx_mem, :b, :r2, :r0, 0},
+          {:add64, :r5, 1},
+          {:jlt64, :r5, :r8, rev_loop_lbl},
+          # Append NUL terminator at data[sni_len] and set prefixlen = (sni_len + 1) * 8
+          {:mov64, :r3, :r8},
+          {:and64, :r3, 0xFF},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_lpm_data_off},
+          {:add64, :r2, :r3},
+          {:st_mem, :b, :r2, 0, 0},
+          {:mov64, :r1, :r8},
+          {:add64, :r1, 1},
+          {:lsh64, :r1, 3},
+          {:stx_mem, :w, :r9, :r1, @sni_lpm_prefix_off},
+          # Single LPM_TRIE lookup handles exact + arbitrary-depth *.suffix wildcards
+          {:ld_map_fd, :r1, domains_map},
+          {:mov64, :r2, :r9},
+          {:call, :map_lookup_elem}
+        ] ++
+        lpm_branch ++
+        [
+          {:label, ech_lbl}
+        ] ++
+        ech_branch ++
+        [
+          {:label, no_sni_lbl}
+        ] ++
+        no_sni_branch ++
+        [
+          {:label, split_lbl}
+        ] ++
+        split_branch ++
+        [
+          {:label, allow_cache_lbl},
+          {:st_mem, :w, :r9, @sni_flow_val_off, 1},
+          {:ld_map_fd, :r1, flows_map},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_flow_key_off},
+          {:mov64, :r3, :r9},
+          {:add64, :r3, @sni_flow_val_off},
+          {:mov64, :r4, 0},
+          {:call, :map_update_elem},
+          {:ja, restore_cont_lbl},
+          {:label, block_cache_lbl},
+          {:st_mem, :w, :r9, @sni_flow_val_off, 2},
+          {:ld_map_fd, :r1, flows_map},
+          {:mov64, :r2, :r9},
+          {:add64, :r2, @sni_flow_key_off},
+          {:mov64, :r3, :r9},
+          {:add64, :r3, @sni_flow_val_off},
+          {:mov64, :r4, 0},
+          {:call, :map_update_elem},
+          {:label, block_cached_lbl},
+          {:ldx_mem, :w, :r9, :r10, @slot_saved_flags},
+          {:ldx_mem, :w, :r7, :r6, data_off},
+          {:ldx_mem, :w, :r8, :r6, data_end_off}
+        ] ++
+        hit_side_effects ++
+        emit_return(st.prog.hook, :drop) ++
+        [
+          {:label, restore_cont_lbl},
+          {:ldx_mem, :w, :r9, :r10, @slot_saved_flags},
+          {:ldx_mem, :w, :r7, :r6, data_off},
+          {:ldx_mem, :w, :r8, :r6, data_end_off},
+          {:label, skip_lbl}
+        ] ++
         cont_dbg
 
     {insns, st}
@@ -1440,12 +1929,20 @@ defmodule Refract.Compiler.Pure do
               :jge64,
               :jlt64,
               :jle64,
+              :jsgt64,
+              :jsge64,
+              :jslt64,
+              :jsle64,
               :jeq32,
               :jne32,
               :jgt32,
               :jge32,
               :jlt32,
-              :jle32
+              :jle32,
+              :jsgt32,
+              :jsge32,
+              :jslt32,
+              :jsle32
             ] do
     with {:ok, rel} <- label_rel_offset(label, slot, labels) do
       {imm_op, reg_op} = jmp_ops!(op)
@@ -1503,6 +2000,10 @@ defmodule Refract.Compiler.Pure do
   defp jmp_ops!(:jge64), do: {0x35, 0x3D}
   defp jmp_ops!(:jlt64), do: {0xA5, 0xAD}
   defp jmp_ops!(:jle64), do: {0xB5, 0xBD}
+  defp jmp_ops!(:jsgt64), do: {0x65, 0x6D}
+  defp jmp_ops!(:jsge64), do: {0x75, 0x7D}
+  defp jmp_ops!(:jslt64), do: {0xC5, 0xCD}
+  defp jmp_ops!(:jsle64), do: {0xD5, 0xDD}
 
   defp jmp_ops!(:jeq32), do: {0x16, 0x1E}
   defp jmp_ops!(:jne32), do: {0x56, 0x5E}
@@ -1510,6 +2011,10 @@ defmodule Refract.Compiler.Pure do
   defp jmp_ops!(:jge32), do: {0x36, 0x3E}
   defp jmp_ops!(:jlt32), do: {0xA6, 0xAE}
   defp jmp_ops!(:jle32), do: {0xB6, 0xBE}
+  defp jmp_ops!(:jsgt32), do: {0x66, 0x6E}
+  defp jmp_ops!(:jsge32), do: {0x76, 0x7E}
+  defp jmp_ops!(:jslt32), do: {0xC6, 0xCE}
+  defp jmp_ops!(:jsle32), do: {0xD6, 0xDE}
 
   # ==================== Multi-Program BTF & BTF.ext Builder ====================
 
@@ -1582,7 +2087,8 @@ defmodule Refract.Compiler.Pure do
     # Optional LPM IPv4 key struct (emitted only when at least one map uses :lpm_ipv4)
     has_lpm_ipv4 =
       Enum.any?(maps, fn m ->
-        Map.get(m, :key_type) == :lpm_ipv4 or Map.get(m, :type) == :lpm_trie
+        Map.get(m, :key_type) == :lpm_ipv4 or
+          (Map.get(m, :type) == :lpm_trie and is_nil(Map.get(m, :key_type)))
       end)
 
     {st, types, next_id, base_types} =
@@ -1677,11 +2183,11 @@ defmodule Refract.Compiler.Pure do
       if map_type_id == @map_types.ringbuf do
         {st, types, nid, [{type_field_off, id_type_ptr, 0}, {max_field_off, id_max_ptr, 64}]}
       else
-        {key_btf_id, types, nid} =
-          resolve_btf_type!(Map.get(m, :key_type, :u32), types, nid, base_types, id_arr_sz)
+        {key_btf_id, st, types, nid} =
+          resolve_btf_type!(Map.get(m, :key_type, :u32), st, types, nid, base_types, id_arr_sz)
 
-        {val_btf_id, types, nid} =
-          resolve_btf_type!(Map.get(m, :value_type, :u64), types, nid, base_types, id_arr_sz)
+        {val_btf_id, st, types, nid} =
+          resolve_btf_type!(Map.get(m, :value_type, :u64), st, types, nid, base_types, id_arr_sz)
 
         {id_key_ptr, types, nid} = btf_add_ptr(types, nid, key_btf_id)
         {id_val_ptr, types, nid} = btf_add_ptr(types, nid, val_btf_id)
@@ -1715,13 +2221,27 @@ defmodule Refract.Compiler.Pure do
     {st, types, nid, id_var, struct_sz}
   end
 
-  defp resolve_btf_type!({:bytes, n}, types, nid, base_types, id_arr_sz)
+  defp resolve_btf_type!({:lpm_bytes, n}, st, types, nid, base_types, id_arr_sz)
        when is_integer(n) and n > 0 do
-    btf_add_array(types, nid, base_types.u8, id_arr_sz, n)
+    {id_data_arr, types, nid} = btf_add_array(types, nid, base_types.u8, id_arr_sz, n)
+    {st, s_off} = btf_str(st, "refract_lpm_bytes_#{n}")
+    {st, p_off} = btf_str(st, "prefixlen")
+    {st, d_off} = btf_str(st, "data")
+
+    {id_struct, types, nid} =
+      btf_add_struct(types, nid, s_off, 4 + n, [{p_off, base_types.u32, 0}, {d_off, id_data_arr, 32}])
+
+    {id_struct, st, types, nid}
   end
 
-  defp resolve_btf_type!(kind, types, nid, base_types, _id_arr_sz) do
-    {Map.fetch!(base_types, kind), types, nid}
+  defp resolve_btf_type!({:bytes, n}, st, types, nid, base_types, id_arr_sz)
+       when is_integer(n) and n > 0 do
+    {id_arr, types, nid} = btf_add_array(types, nid, base_types.u8, id_arr_sz, n)
+    {id_arr, st, types, nid}
+  end
+
+  defp resolve_btf_type!(kind, st, types, nid, base_types, _id_arr_sz) do
+    {Map.fetch!(base_types, kind), st, types, nid}
   end
 
   defp btf_str(%{bin: bin, map: map} = st, str) do

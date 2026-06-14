@@ -29,6 +29,9 @@ defmodule Refract.IR do
   @debug_ringbuf_name "__refract_debug_rb"
   @sample_counter_name "__refract_sample_cnt"
   @pid_filter_map_name "__refract_pid_filter"
+  @sni_scratch_map_name "__refract_sni_scratch"
+  @sni_flows_map_name "__refract_sni_flows"
+  @sni_scratch_size 2304
 
   @map_type_ids %{
     hash: 1,
@@ -52,7 +55,15 @@ defmodule Refract.IR do
     @type kind ::
             :percpu_array | :array | :hash | :percpu_hash | :lru_hash | :lpm_trie | :ringbuf
 
-    @type btf_type :: :none | :u8 | :u16 | :u32 | :u64 | :lpm_ipv4 | {:bytes, pos_integer()}
+    @type btf_type ::
+            :none
+            | :u8
+            | :u16
+            | :u32
+            | :u64
+            | :lpm_ipv4
+            | {:lpm_bytes, pos_integer()}
+            | {:bytes, pos_integer()}
 
     @type t :: %__MODULE__{
             id: atom(),
@@ -92,6 +103,7 @@ defmodule Refract.IR do
             :drop_invalid
             | :match_l4_port
             | :blocklist_lookup
+            | :tls_sni
             | :count_packets
             | :count_tracepoint
             | :emit_ringbuf
@@ -164,6 +176,9 @@ defmodule Refract.IR do
             license: String.t(),
             maps: [MapDef.t()],
             programs: [Program.t()],
+            globals: [map()],
+            c_preamble: [String.t()],
+            compiler_opts: keyword(),
             meta: map()
           }
 
@@ -172,6 +187,9 @@ defmodule Refract.IR do
       license: "GPL",
       maps: [],
       programs: [],
+      globals: [],
+      c_preamble: [],
+      compiler_opts: [],
       meta: %{}
     ]
   end
@@ -229,6 +247,56 @@ defmodule Refract.IR do
   Returns the canonical hidden tracepoint OS PID filter `HASH` map name.
   """
   def pid_filter_map_name, do: @pid_filter_map_name
+
+  @doc """
+  Returns the canonical hidden `PERCPU_ARRAY` scratch map name used by `:tls_sni`.
+  """
+  def sni_scratch_map_name, do: @sni_scratch_map_name
+
+  @doc """
+  Returns the canonical hidden `LRU_HASH` 5-tuple flow cache map name used by `:tls_sni`.
+  """
+  def sni_flows_map_name, do: @sni_flows_map_name
+
+  @doc """
+  Constructs the hidden `PERCPU_ARRAY` scratch buffer map (`value_size: 2304`,
+  `max_entries: 1`) used by `Refract.Plugs.TLSSNI`.
+  """
+  def sni_scratch_map do
+    %MapDef{
+      id: String.to_atom(@sni_scratch_map_name),
+      name: @sni_scratch_map_name,
+      kind: :percpu_array,
+      key_size: 4,
+      value_size: @sni_scratch_size,
+      max_entries: 1,
+      key_type: :u32,
+      value_type: {:bytes, @sni_scratch_size},
+      map_flags: 0,
+      hidden: true,
+      meta: %{tls_sni_scratch: true}
+    }
+  end
+
+  @doc """
+  Constructs the hidden 5-tuple `LRU_HASH` flow verdict cache (`key_size: 12`,
+  `value_size: 4`) used by `Refract.Plugs.TLSSNI`.
+  """
+  def sni_flows_map(opts \\ []) when is_list(opts) do
+    %MapDef{
+      id: String.to_atom(@sni_flows_map_name),
+      name: @sni_flows_map_name,
+      kind: :lru_hash,
+      key_size: 12,
+      value_size: 4,
+      max_entries: Keyword.get(opts, :max_entries, 65_536),
+      key_type: {:bytes, 12},
+      value_type: :u32,
+      map_flags: 0,
+      hidden: true,
+      meta: %{tls_sni_flows: true}
+    }
+  end
 
   @doc """
   Constructs the hidden `HASH` map definition (`4B u32 PID -> 4B u32`) used to
@@ -328,7 +396,8 @@ defmodule Refract.IR do
   end
 
   @doc """
-  Constructs a `%Refract.IR.MapDef{}` for an IPv4 exact or CIDR LPM blocklist.
+  Constructs a `%Refract.IR.MapDef{}` for an IPv4 (`:lru_hash`, `:hash`,
+  `:lpm_ipv4`) or reversed-FQDN domain (`:lpm_domain`) blocklist.
   """
   def blocklist_map(id, opts \\ []) when is_atom(id) and is_list(opts) do
     type = Keyword.get(opts, :type, :lru_hash)
@@ -338,6 +407,7 @@ defmodule Refract.IR do
     {kind, key_size, key_type, default_flags} =
       case type do
         t when t in [:lpm_ipv4, :lpm_trie, :cidr] -> {:lpm_trie, 8, :lpm_ipv4, @bpf_f_no_prealloc}
+        t when t in [:lpm_domain, :domain, :fqdn] -> {:lpm_trie, 260, {:lpm_bytes, 256}, @bpf_f_no_prealloc}
         t when t in [:hash, :ipv4_hash] -> {:hash, 4, :u32, 0}
         t when t in [:lru_hash, :ipv4_lru_hash] -> {:lru_hash, 4, :u32, 0}
         other -> {other, 4, :u32, 0}
@@ -356,6 +426,15 @@ defmodule Refract.IR do
       hidden: Keyword.get(opts, :hidden, false),
       meta: Keyword.get(opts, :meta, %{})
     }
+  end
+
+  @doc """
+  Constructs a `%Refract.IR.MapDef{}` for an IPv4 or reversed-FQDN domain
+  allowlist (symmetric to `blocklist_map/2`, tagged with `meta.role = :allowlist`).
+  """
+  def allowlist_map(id, opts \\ []) when is_atom(id) and is_list(opts) do
+    meta = opts |> Keyword.get(:meta, %{}) |> Map.put(:role, :allowlist)
+    blocklist_map(id, Keyword.put(opts, :meta, meta))
   end
 
   @doc """
@@ -434,6 +513,12 @@ defmodule Refract.IR do
         ensure_pid_filter_map(maps)
       else
         maps
+      end
+
+    maps =
+      case max_sni_flow_entries(programs) do
+        nil -> maps
+        flow_entries -> maps |> ensure_sni_scratch_map() |> ensure_sni_flows_map(flow_entries)
       end
 
     %{ir | maps: maps, programs: programs}
@@ -552,6 +637,9 @@ defmodule Refract.IR do
         :blocklist_lookup ->
           %{acc | eth: acc.eth or need_eth, ipv4: true, needs_header_cache: true}
 
+        :tls_sni ->
+          %{acc | eth: acc.eth or need_eth, ipv4: true, tcp: true, needs_header_cache: true}
+
         :match_l4_port ->
           proto = Map.get(args, :proto)
 
@@ -614,7 +702,7 @@ defmodule Refract.IR do
       debug_trace or
         pid_filter_enabled?(prog) or
         Enum.any?(all_ops, fn %Op{op: op, args: args} ->
-          op in [:blocklist_lookup, :count_packets, :count_tracepoint, :emit_ringbuf] or
+          op in [:blocklist_lookup, :tls_sni, :count_packets, :count_tracepoint, :emit_ringbuf] or
             Map.get(args, :count) != nil or Map.get(args, :emit) != nil
         end)
 
@@ -757,6 +845,14 @@ defmodule Refract.IR do
     "program #{inspect(prog)} has invalid PID filter #{inspect(pids)} (expected list of positive integers)"
   end
 
+  def format_error({:unsupported_hook_for_op, prog, op, hook, allowed}) do
+    "program #{inspect(prog)} uses #{inspect(op)} on unsupported hook #{inspect(hook)} (expected #{inspect(allowed)})"
+  end
+
+  def format_error({:invalid_tls_sni_option, prog, key, val}) do
+    "program #{inspect(prog)} has invalid :tls_sni option #{inspect(key)}=#{inspect(val)}"
+  end
+
   def format_error(other), do: inspect(other)
 
   # ==================== Internal Normalization ====================
@@ -778,7 +874,14 @@ defmodule Refract.IR do
           {:none, :none}
 
         :lpm_trie ->
-          {m.key_type || :lpm_ipv4, m.value_type || infer_btf_type(m.value_size)}
+          default_lpm_key =
+            if is_integer(m.key_size) and m.key_size > 8 do
+              {:lpm_bytes, m.key_size - 4}
+            else
+              :lpm_ipv4
+            end
+
+          {m.key_type || default_lpm_key, m.value_type || infer_btf_type(m.value_size)}
 
         _ ->
           {m.key_type || infer_btf_type(m.key_size), m.value_type || infer_btf_type(m.value_size)}
@@ -902,6 +1005,39 @@ defmodule Refract.IR do
       maps
     else
       maps ++ [pid_filter_map()]
+    end
+  end
+
+  defp max_sni_flow_entries(programs) do
+    programs
+    |> Enum.flat_map(&flatten_ops(&1.ops))
+    |> Enum.reduce(nil, fn
+      %Op{op: :tls_sni, args: args}, acc ->
+        entries = Map.get(args, :flow_entries, 65_536)
+        if is_nil(acc), do: entries, else: max(acc, entries)
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp ensure_sni_scratch_map(maps) do
+    if Enum.any?(maps, &(&1.name == @sni_scratch_map_name)) do
+      maps
+    else
+      maps ++ [sni_scratch_map()]
+    end
+  end
+
+  defp ensure_sni_flows_map(maps, max_entries) do
+    case Enum.find_index(maps, &(&1.name == @sni_flows_map_name)) do
+      nil ->
+        maps ++ [sni_flows_map(max_entries: max_entries)]
+
+      idx ->
+        List.update_at(maps, idx, fn m ->
+          %{m | max_entries: max(m.max_entries, max_entries)}
+        end)
     end
   end
 
@@ -1117,7 +1253,7 @@ defmodule Refract.IR do
   end
 
   defp validate_op(errs, %Program{hook: {:tracepoint, _}, name: pname}, %Op{op: op}, _bi, _bn)
-       when op in [:drop_invalid, :match_l4_port, :blocklist_lookup, :count_packets, :scope] do
+       when op in [:drop_invalid, :match_l4_port, :blocklist_lookup, :tls_sni, :count_packets, :scope] do
     [{:packet_op_in_tracepoint, pname, op} | errs]
   end
 
@@ -1175,6 +1311,58 @@ defmodule Refract.IR do
           {:error, _} -> [{:invalid_cidr, prog.name, cidr} | acc]
         end
       end)
+
+    errs
+    |> validate_optional_counter(prog.name, Map.get(args, :count), 0, bi, bn)
+    |> validate_optional_stream(prog.name, Map.get(args, :emit), bi, bn)
+  end
+
+  defp validate_op(errs, prog, %Op{op: :tls_sni, args: args}, bi, bn) do
+    errs =
+      case prog.hook do
+        {:tcx, _} ->
+          errs
+
+        {:cgroup_skb, _} ->
+          errs
+
+        other ->
+          [{:unsupported_hook_for_op, prog.name, :tls_sni, other, [:tcx, :cgroup_skb]} | errs]
+      end
+
+    map_ref = Map.get(args, :map)
+    mode = Map.get(args, :mode, :blocklist)
+    ech_action = Map.get(args, :ech_action, :pass)
+    split_action = Map.get(args, :split_action, :pass)
+    max_extensions = Map.get(args, :max_extensions, 16)
+    flow_entries = Map.get(args, :flow_entries, 65_536)
+
+    errs = validate_domain_lpm_map(errs, prog.name, map_ref, bi, bn)
+
+    errs =
+      if mode in [:blocklist, :allowlist],
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :mode, mode} | errs]
+
+    errs =
+      if ech_action in [:pass, :drop],
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :ech_action, ech_action} | errs]
+
+    errs =
+      if split_action in [:pass, :drop, :alert],
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :split_action, split_action} | errs]
+
+    errs =
+      if is_integer(max_extensions) and max_extensions in 1..64,
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :max_extensions, max_extensions} | errs]
+
+    errs =
+      if is_integer(flow_entries) and flow_entries >= 1,
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :flow_entries, flow_entries} | errs]
 
     errs
     |> validate_optional_counter(prog.name, Map.get(args, :count), 0, bi, bn)
@@ -1347,6 +1535,23 @@ defmodule Refract.IR do
     end
   end
 
+  defp validate_domain_lpm_map(errs, pname, ref, bi, bn) do
+    case fetch_map(ref, bi, bn) do
+      nil ->
+        [{:unknown_map, pname, ref} | errs]
+
+      %MapDef{kind: :lpm_trie, key_size: ks, value_size: vs} ->
+        if ks == 260 and vs >= 4 do
+          errs
+        else
+          [{:incompatible_map_sizes, pname, ref, {ks, vs}, {260, 4}} | errs]
+        end
+
+      %MapDef{kind: kind} ->
+        [{:incompatible_map_kind, pname, ref, kind, [:lpm_trie]} | errs]
+    end
+  end
+
   defp validate_optional_stream(errs, _pname, nil, _bi, _bn), do: errs
 
   defp validate_optional_stream(errs, pname, ref, bi, bn) do
@@ -1430,6 +1635,10 @@ defmodule Refract.IR do
 
         :blocklist_lookup ->
           {16, 3}
+
+        :tls_sni ->
+          max_ext = Map.get(args, :max_extensions, 16)
+          {120 + max_ext * 12, 24 + max_ext * 3}
 
         :count_packets ->
           if Map.get(args, :bytes, false), do: {24, 2}, else: {12, 1}

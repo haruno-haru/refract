@@ -14,6 +14,7 @@ defmodule Refract.Sim do
   alias Refract.IR.MapDef
   alias Refract.IR.Op
   alias Refract.IR.Program
+  alias Refract.Map, as: BpfMap
   alias Refract.Packet
 
   @doc """
@@ -206,6 +207,17 @@ defmodule Refract.Sim do
     end
   end
 
+  defp execute_ops([%Op{op: :tls_sni, args: args} = op | rest], ctx, trace, sim) do
+    parsed = ctx.parsed
+
+    if not parsed.l4_ok or parsed.proto != 6 do
+      sim = maybe_emit_debug(ctx, op, :cont, sim)
+      execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+    else
+      execute_tls_sni(op, args, rest, ctx, trace, sim)
+    end
+  end
+
   defp execute_ops([%Op{op: :count_packets, args: args} = op | rest], ctx, trace, sim) do
     slot = Map.get(args, :slot, 0)
     bytes? = Map.get(args, :bytes, false)
@@ -276,6 +288,9 @@ defmodule Refract.Sim do
       ipv4_dst: <<0, 0, 0, 0>>,
       sport: 0,
       dport: 0,
+      tcp_hdr_ok: false,
+      tcp_flags: 0,
+      tcp_payload: <<>>,
       pkt_len: 0
     }
   end
@@ -294,6 +309,9 @@ defmodule Refract.Sim do
       ipv4_dst: <<0, 0, 0, 0>>,
       sport: 0,
       dport: 0,
+      tcp_hdr_ok: false,
+      tcp_flags: 0,
+      tcp_payload: <<>>,
       pkt_len: pkt_len
     }
 
@@ -333,6 +351,9 @@ defmodule Refract.Sim do
       ipv4_dst: <<0, 0, 0, 0>>,
       sport: 0,
       dport: 0,
+      tcp_hdr_ok: false,
+      tcp_flags: 0,
+      tcp_payload: <<>>,
       pkt_len: pkt_len
     }
 
@@ -376,7 +397,8 @@ defmodule Refract.Sim do
 
       if proto in [6, 17] and pkt_len >= l4_off + 4 do
         <<sport::big-16, dport::big-16>> = binary_part(bin, l4_off, 4)
-        %{st | l4_ok: true, sport: sport, dport: dport}
+        st = %{st | l4_ok: true, sport: sport, dport: dport}
+        parse_tcp_meta(st, bin, l4_off, pkt_len)
       else
         st
       end
@@ -404,12 +426,29 @@ defmodule Refract.Sim do
 
       if proto in [6, 17] and pkt_len >= l4_off + 4 do
         <<sport::big-16, dport::big-16>> = binary_part(l3, l4_off, 4)
-        %{st | l4_ok: true, sport: sport, dport: dport}
+        st = %{st | l4_ok: true, sport: sport, dport: dport}
+        parse_tcp_meta(st, l3, l4_off, pkt_len)
       else
         st
       end
     end
   end
+
+  defp parse_tcp_meta(%{proto: 6} = st, bin, l4_off, pkt_len) when pkt_len >= l4_off + 14 do
+    doff_byte = :binary.at(bin, l4_off + 12)
+    flags = :binary.at(bin, l4_off + 13)
+    tcp_hdr_len = (doff_byte >>> 4) * 4
+
+    if tcp_hdr_len >= 20 and pkt_len >= l4_off + tcp_hdr_len do
+      payload_off = l4_off + tcp_hdr_len
+      payload = binary_part(bin, payload_off, pkt_len - payload_off)
+      %{st | tcp_hdr_ok: true, tcp_flags: flags, tcp_payload: payload}
+    else
+      %{st | tcp_flags: flags}
+    end
+  end
+
+  defp parse_tcp_meta(st, _bin, _l4_off, _pkt_len), do: st
 
   defp scope_matches?(parsed, args) do
     proto = Map.get(args, :proto, :any)
@@ -507,6 +546,322 @@ defmodule Refract.Sim do
       {:error, _} -> :error
     end
   end
+
+  # ==================== TLS SNI Simulation (Matches Compiler.Pure Exactly) ====================
+
+  defp execute_tls_sni(op, args, rest, ctx, trace, sim) do
+    parsed = ctx.parsed
+    flows_id = String.to_atom(IR.sni_flows_map_name())
+    flows_map = Map.get(sim.maps, flows_id, %{})
+
+    flow_key =
+      <<parsed.ipv4_src::binary-size(4), parsed.ipv4_dst::binary-size(4), parsed.sport::big-16,
+        parsed.dport::big-16>>
+
+    cond do
+      (parsed.tcp_flags &&& 0x02) != 0 ->
+        updated_flows = Map.delete(flows_map, flow_key)
+        sim = %{sim | maps: Map.put(sim.maps, flows_id, updated_flows)}
+        sim = maybe_emit_debug(ctx, op, :cont, sim)
+        execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+
+      Map.has_key?(flows_map, flow_key) ->
+        verdict = decode_flow_verdict(Map.fetch!(flows_map, flow_key))
+
+        if verdict == 2 do
+          sni_halt_drop(op, args, ctx, trace, sim)
+        else
+          sim = maybe_emit_debug(ctx, op, :cont, sim)
+          execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+        end
+
+      not parsed.tcp_hdr_ok or byte_size(parsed.tcp_payload) < 6 ->
+        sim = maybe_emit_debug(ctx, op, :cont, sim)
+        execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+
+      true ->
+        buf = binary_part(parsed.tcp_payload, 0, min(byte_size(parsed.tcp_payload), 1536))
+        mode = Map.get(args, :mode, :blocklist)
+        ech_action = Map.get(args, :ech_action, :pass)
+        split_action = Map.get(args, :split_action, :pass)
+        max_ext = Map.get(args, :max_extensions, 16)
+        map_def = fetch_map!(ctx, args.map)
+        domain_entries = Map.get(sim.maps, map_def.id)
+
+        case parse_tls_client_hello(buf, max_ext, ech_action) do
+          :not_client_hello ->
+            sim = maybe_emit_debug(ctx, op, :cont, sim)
+            execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+
+          :ech ->
+            if ech_action == :drop do
+              sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 2)
+              sni_halt_drop(op, args, ctx, trace, sim)
+            else
+              sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 1)
+              sim = maybe_emit_debug(ctx, op, :cont, sim)
+              execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+            end
+
+          :split ->
+            case split_action do
+              :drop ->
+                sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 2)
+                sni_halt_drop(op, args, ctx, trace, sim)
+
+              :alert ->
+                sim = maybe_emit_stream(sim, ctx, Map.get(args, :emit), op.plug_id, :pass)
+                sim = maybe_emit_debug(ctx, op, :cont, sim)
+                execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+
+              :pass ->
+                sim = maybe_emit_debug(ctx, op, :cont, sim)
+                execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+            end
+
+          :no_sni ->
+            if mode == :allowlist do
+              sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 2)
+              sni_halt_drop(op, args, ctx, trace, sim)
+            else
+              sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 1)
+              sim = maybe_emit_debug(ctx, op, :cont, sim)
+              execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+            end
+
+          {:sni, host} ->
+            matched? = domain_lpm_hit?(domain_entries, host)
+
+            drop? =
+              case mode do
+                :blocklist -> matched?
+                :allowlist -> not matched?
+              end
+
+            if drop? do
+              sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 2)
+              sni_halt_drop(op, args, ctx, trace, sim)
+            else
+              sim = cache_flow_verdict(sim, flows_id, flows_map, flow_key, 1)
+              sim = maybe_emit_debug(ctx, op, :cont, sim)
+              execute_ops(rest, ctx, [{op.plug, :cont} | trace], sim)
+            end
+        end
+    end
+  end
+
+  defp sni_halt_drop(op, args, ctx, trace, sim) do
+    sim =
+      sim
+      |> maybe_inc_counter(ctx, Map.get(args, :count), 0, 1)
+      |> maybe_emit_stream(ctx, Map.get(args, :emit), op.plug_id, :drop)
+      |> then(&maybe_emit_debug(ctx, op, :drop, &1))
+
+    {:drop, Enum.reverse([{op.plug, {:halt, :drop}} | trace]), sim}
+  end
+
+  defp cache_flow_verdict(sim, flows_id, flows_map, flow_key, verdict) do
+    %{sim | maps: Map.put(sim.maps, flows_id, Map.put(flows_map, flow_key, verdict))}
+  end
+
+  defp decode_flow_verdict(<<v::little-unsigned-32>>), do: v
+  defp decode_flow_verdict(v) when is_integer(v), do: v
+  defp decode_flow_verdict(_), do: 0
+
+  defp parse_tls_client_hello(
+         <<0x16, 0x03, ver_minor, rec_len::big-16, 0x01, _::binary>> = buf,
+         max_ext,
+         ech_action
+       )
+       when ver_minor <= 0x04 do
+    copy_len = byte_size(buf)
+
+    if copy_len < 44 do
+      :split
+    else
+      sid_len = :binary.at(buf, 43)
+      pos = 44 + sid_len
+
+      with {:ok, cs_len} <- read_be16(buf, pos, copy_len),
+           pos = pos + 2 + cs_len,
+           {:ok, cm_len} <- read_u8(buf, pos, copy_len),
+           pos = pos + 1 + cm_len do
+        case read_be16(buf, pos, copy_len) do
+          :split ->
+            if copy_len < 5 + rec_len, do: :split, else: :no_sni
+
+          {:ok, ext_total_len} ->
+            ext_start = pos + 2
+            ext_end = ext_start + ext_total_len
+            truncated = ext_end > copy_len
+            scan_end = min(ext_end, copy_len)
+            scan_tls_extensions(buf, ext_start, scan_end, max_ext, ech_action, truncated, nil)
+        end
+      else
+        :split -> :split
+      end
+    end
+  end
+
+  defp parse_tls_client_hello(_buf, _max_ext, _ech_action), do: :not_client_hello
+
+  defp scan_tls_extensions(buf, pos, scan_end, remaining, ech_action, truncated, saved_sni_off) do
+    cond do
+      remaining <= 0 or pos + 4 > scan_end ->
+        cond do
+          is_integer(saved_sni_off) -> extract_sni_host(buf, saved_sni_off, scan_end)
+          truncated -> :split
+          true -> :no_sni
+        end
+
+      true ->
+        <<ext_type::big-16, ext_len::big-16>> = binary_part(buf, pos, 4)
+        payload_off = pos + 4
+
+        cond do
+          ext_type == 0xFE0D ->
+            :ech
+
+          ext_type == 0x0000 and ech_action != :drop ->
+            extract_sni_host(buf, payload_off, scan_end)
+
+          ext_type == 0x0000 and ech_action == :drop ->
+            next_pos = payload_off + ext_len
+
+            if next_pos >= scan_end do
+              extract_sni_host(buf, payload_off, scan_end)
+            else
+              scan_tls_extensions(
+                buf,
+                next_pos,
+                scan_end,
+                remaining - 1,
+                ech_action,
+                truncated,
+                payload_off
+              )
+            end
+
+          true ->
+            next_pos = payload_off + ext_len
+
+            if next_pos >= scan_end do
+              cond do
+                is_integer(saved_sni_off) -> extract_sni_host(buf, saved_sni_off, scan_end)
+                truncated -> :split
+                true -> :no_sni
+              end
+            else
+              scan_tls_extensions(
+                buf,
+                next_pos,
+                scan_end,
+                remaining - 1,
+                ech_action,
+                truncated,
+                saved_sni_off
+              )
+            end
+        end
+    end
+  end
+
+  defp extract_sni_host(buf, off, scan_end) do
+    if off + 5 > scan_end do
+      :split
+    else
+      <<_list_len::big-16, name_type::8, sni_len::big-16>> = binary_part(buf, off, 5)
+
+      cond do
+        name_type != 0 ->
+          :no_sni
+
+        sni_len == 0 or sni_len > 253 ->
+          :no_sni
+
+        off + 5 + sni_len > scan_end ->
+          :split
+
+        true ->
+          raw = binary_part(buf, off + 5, sni_len)
+
+          trimmed =
+            if :binary.at(raw, byte_size(raw) - 1) == ?. do
+              binary_part(raw, 0, byte_size(raw) - 1)
+            else
+              raw
+            end
+
+          if byte_size(trimmed) == 0 do
+            :no_sni
+          else
+            {:sni, ascii_downcase(trimmed)}
+          end
+      end
+    end
+  end
+
+  defp read_be16(buf, pos, limit) when pos + 2 <= limit do
+    <<v::big-16>> = binary_part(buf, pos, 2)
+    {:ok, v}
+  end
+
+  defp read_be16(_buf, _pos, _limit), do: :split
+
+  defp read_u8(buf, pos, limit) when pos + 1 <= limit do
+    {:ok, :binary.at(buf, pos)}
+  end
+
+  defp read_u8(_buf, _pos, _limit), do: :split
+
+  defp ascii_downcase(bin) do
+    for <<b <- bin>>, into: <<>> do
+      if b >= ?A and b <= ?Z, do: <<b + 32>>, else: <<b>>
+    end
+  end
+
+  defp domain_lpm_hit?(nil, _host), do: false
+
+  defp domain_lpm_hit?(entries, host) when is_binary(host) do
+    rev = host |> :binary.bin_to_list() |> Enum.reverse() |> :erlang.list_to_binary()
+    query_prefix = (byte_size(rev) + 1) * 8
+    query_data = rev <> <<0>> <> :binary.copy(<<0>>, 255 - byte_size(rev))
+
+    entries
+    |> extract_entry_keys()
+    |> Enum.any?(fn entry ->
+      case parse_domain_lpm_entry(entry) do
+        {:ok, rule_prefix, rule_data} ->
+          lpm_bits_match?(query_data, query_prefix, rule_data, rule_prefix)
+
+        :error ->
+          false
+      end
+    end)
+  end
+
+  defp parse_domain_lpm_entry(<<prefix::little-32, data::binary-size(256)>>)
+       when prefix in 0..2048 do
+    {:ok, prefix, data}
+  end
+
+  defp parse_domain_lpm_entry(str) when is_binary(str) do
+    case BpfMap.encode_lpm_domain_key(str) do
+      {:ok, <<prefix::little-32, data::binary-size(256)>>} -> {:ok, prefix, data}
+      _ -> :error
+    end
+  end
+
+  defp parse_domain_lpm_entry(_), do: :error
+
+  defp lpm_bits_match?(query_data, query_prefix, rule_data, rule_prefix)
+       when rule_prefix >= 0 and rule_prefix <= query_prefix do
+    <<q::bitstring-size(^rule_prefix), _::bitstring>> = query_data
+    <<r::bitstring-size(^rule_prefix), _::bitstring>> = rule_data
+    q == r
+  end
+
+  defp lpm_bits_match?(_, _, _, _), do: false
 
   # ==================== Counters, RingBuf, & Debug Trace State ====================
 

@@ -333,7 +333,7 @@ defmodule Refract.Test do
     entries
     |> normalize_kv_entries(1)
     |> Enum.reduce_while(:ok, fn {raw_key, raw_val}, :ok ->
-      with {:ok, key_bin} <- encode_lpm_key(raw_key),
+      with {:ok, key_bin} <- encode_lpm_key(raw_key, m),
            {:ok, val_bin} <- encode_value_bin(raw_val, m.value_size),
            :ok <- BpfMap.update(obj, m.name, key_bin, val_bin, :any) do
         {:cont, :ok}
@@ -473,11 +473,23 @@ defmodule Refract.Test do
   defp encode_array_key(<<_::32>> = bin), do: {:ok, bin}
   defp encode_array_key(other), do: {:error, {:invalid_array_key, other}}
 
-  defp encode_lpm_key(<<prefix::little-32, _::binary-size(4)>> = bin) when prefix in 0..32 do
+  defp encode_lpm_key(bin, %MapDef{key_size: ks}) when is_binary(bin) and byte_size(bin) == ks do
     {:ok, bin}
   end
 
-  defp encode_lpm_key(entry), do: Packet.encode_lpm_key(entry)
+  defp encode_lpm_key(entry, %MapDef{key_size: 260}) do
+    BpfMap.encode_lpm_domain_key(entry)
+  end
+
+  defp encode_lpm_key(entry, %MapDef{key_type: {:lpm_bytes, _}}) do
+    BpfMap.encode_lpm_domain_key(entry)
+  end
+
+  defp encode_lpm_key(<<prefix::little-32, _::binary-size(4)>> = bin, _m) when prefix in 0..32 do
+    {:ok, bin}
+  end
+
+  defp encode_lpm_key(entry, _m), do: Packet.encode_lpm_key(entry)
 
   defp encode_hash_key(bin, key_size) when is_binary(bin) and byte_size(bin) == key_size do
     {:ok, bin}

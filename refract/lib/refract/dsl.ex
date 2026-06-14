@@ -38,6 +38,8 @@ defmodule Refract.DSL do
 
   defmacro __using__(opts \\ []) do
     license = Keyword.get(opts, :license, "GPL")
+    compiler = Keyword.get(opts, :compiler, Refract.Compiler.Pure)
+    compiler_opts = Keyword.get(opts, :compiler_opts, [])
 
     quote do
       import Refract.DSL,
@@ -46,6 +48,8 @@ defmodule Refract.DSL do
           counter: 2,
           blocklist: 1,
           blocklist: 2,
+          allowlist: 1,
+          allowlist: 2,
           stream: 1,
           stream: 2,
           bpf_map: 2,
@@ -70,7 +74,11 @@ defmodule Refract.DSL do
       Module.register_attribute(__MODULE__, :__refract_maps__, accumulate: true)
       Module.register_attribute(__MODULE__, :__refract_programs__, accumulate: true)
       Module.register_attribute(__MODULE__, :__refract_plug_maps__, accumulate: true)
+      Module.register_attribute(__MODULE__, :__refract_globals__, accumulate: true)
+      Module.register_attribute(__MODULE__, :__refract_c_preamble__, accumulate: true)
       Module.put_attribute(__MODULE__, :__refract_license__, unquote(license))
+      Module.put_attribute(__MODULE__, :__refract_compiler__, unquote(compiler))
+      Module.put_attribute(__MODULE__, :__refract_compiler_opts__, unquote(compiler_opts))
       Module.put_attribute(__MODULE__, :__refract_in_hook__, false)
       Module.put_attribute(__MODULE__, :__refract_hook_ops__, [])
       Module.put_attribute(__MODULE__, :__refract_hook_default__, :pass)
@@ -92,11 +100,24 @@ defmodule Refract.DSL do
   end
 
   @doc """
-  Declares a module-level IPv4 blocklist map (`type: :lpm_ipv4 | :lru_hash | :hash`).
+  Declares a module-level IPv4 or domain blocklist map
+  (`type: :lpm_ipv4 | :lpm_domain | :lru_hash | :hash`).
   """
   defmacro blocklist(id, opts \\ []) do
     quote do
       @__refract_maps__ Refract.IR.blocklist_map(unquote(id), unquote(opts))
+    end
+  end
+
+  @doc """
+  Declares a module-level IPv4 or domain allowlist map
+  (`type: :lpm_domain | :lpm_ipv4 | :lru_hash | :hash`).
+
+      allowlist :allowed_domains, type: :lpm_domain, max_entries: 10_000
+  """
+  defmacro allowlist(id, opts \\ []) do
+    quote do
+      @__refract_maps__ Refract.IR.allowlist_map(unquote(id), unquote(opts))
     end
   end
 
@@ -499,7 +520,20 @@ defmodule Refract.DSL do
     declared_maps = Module.get_attribute(mod, :__refract_maps__) |> Enum.reverse()
     plug_maps = Module.get_attribute(mod, :__refract_plug_maps__) |> Enum.reverse()
     programs = Module.get_attribute(mod, :__refract_programs__) |> Enum.reverse()
+    globals = Module.get_attribute(mod, :__refract_globals__) |> Enum.reverse()
+    c_preamble = Module.get_attribute(mod, :__refract_c_preamble__) |> Enum.reverse()
     license = Module.get_attribute(mod, :__refract_license__) || "GPL"
+    compiler = Module.get_attribute(mod, :__refract_compiler__) || Pure
+    compiler_opts = Module.get_attribute(mod, :__refract_compiler_opts__) || []
+
+    unless is_atom(compiler) and Code.ensure_loaded?(compiler) and
+             function_exported?(compiler, :compile_ir, 2) do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "invalid Refract :compiler #{inspect(compiler)} (expected a module implementing Refract.Compiler)"
+    end
 
     merged_maps = merge_maps(declared_maps, plug_maps)
 
@@ -507,38 +541,60 @@ defmodule Refract.DSL do
       module: mod,
       license: license,
       maps: merged_maps,
-      programs: programs
+      programs: programs,
+      globals: globals,
+      c_preamble: c_preamble,
+      compiler_opts: compiler_opts
     }
 
-    compiled = Pure.compile_ir!(ir_module)
+    compiled =
+      case compiler.compile_ir(ir_module, compiler_opts) do
+        {:ok, %{elf: elf} = res} when is_binary(elf) ->
+          res
+
+        {:error, errors} when is_list(errors) ->
+          msg = errors |> Enum.map(&IR.format_error/1) |> Enum.join("\n  - ")
+          raise ArgumentError, "Refract IR validation failed:\n  - " <> msg
+
+        {:error, reason} ->
+          raise CompileError,
+            file: env.file,
+            line: env.line,
+            description: "Refract compiler #{inspect(compiler)} failed: #{inspect(reason)}"
+      end
+
+    compiled_ir = Map.get(compiled, :ir, ir_module)
+    source_map = Map.get(compiled, :source_map, %{})
 
     headers_by_prog =
-      Map.new(compiled.ir.programs, fn %Program{} = p ->
+      Map.new(compiled_ir.programs, fn %Program{} = p ->
         {p.name, IR.analyze_headers(p)}
       end)
 
     meta = %{
-      license: compiled.ir.license,
-      insn_counts: compiled.insn_counts,
-      stack_bytes: compiled.stack_bytes,
+      license: compiled_ir.license,
+      compiler: compiler,
+      insn_counts: Map.get(compiled, :insn_counts, %{}),
+      stack_bytes: Map.get(compiled, :stack_bytes, %{}),
       headers: headers_by_prog
     }
 
     quote do
       @__refract_elf__ unquote(compiled.elf)
-      @__refract_ir__ unquote(Macro.escape(compiled.ir))
-      @__refract_source_map__ unquote(Macro.escape(compiled.source_map))
+      @__refract_ir__ unquote(Macro.escape(compiled_ir))
+      @__refract_source_map__ unquote(Macro.escape(source_map))
       @__refract_meta__ unquote(Macro.escape(meta))
 
       @doc """
       Returns AOT-compiled eBPF artifacts embedded at compile time:
-      `:elf`, `:ir`, `:source_map`, `:maps`, `:programs`, or `:meta`.
+      `:elf`, `:ir`, `:source_map`, `:maps`, `:programs`, `:compiler`, or `:meta`.
       """
       def __refract__(:elf), do: @__refract_elf__
       def __refract__(:ir), do: @__refract_ir__
       def __refract__(:source_map), do: @__refract_source_map__
       def __refract__(:maps), do: @__refract_ir__.maps
       def __refract__(:programs), do: @__refract_ir__.programs
+      def __refract__(:compiler), do: @__refract_compiler__
       def __refract__(:meta), do: @__refract_meta__
 
       @doc """
@@ -547,7 +603,10 @@ defmodule Refract.DSL do
       drop counter for live zero-downtime tracing.
       """
       def compile_debug(opts \\ []) when is_list(opts) do
-        Refract.Compiler.Pure.compile_ir(@__refract_ir__, Keyword.put(opts, :debug_trace, true))
+        @__refract_compiler__.compile_ir(
+          @__refract_ir__,
+          Keyword.merge(@__refract_compiler_opts__, Keyword.put(opts, :debug_trace, true))
+        )
       end
 
       @doc """
@@ -629,6 +688,11 @@ defmodule Refract.DSL do
     :map_specs,
     :source_map,
     :program,
+    :globals,
+    :autoload,
+    :prog_arrays,
+    :swap_strategy,
+    :bpf_token_path,
     :restart,
     :shutdown
   ]

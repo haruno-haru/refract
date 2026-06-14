@@ -2,26 +2,47 @@ defmodule Refract.Target do
   @moduledoc """
   Ergonomic target validation and resolution for `Refract` kernel attachments.
 
-  Keeps policy modules decoupled from runtime deployment targets by translating
-  high-level attachment targets into concrete kernel attach specifications:
+      {:ok, {:cgroup, "/sys/fs/cgroup/system.slice/nginx.service"}} =
+        Refract.Target.resolve({:systemd, "nginx.service"})
 
+      {:ok, "/lib/aarch64-linux-gnu/libssl.so.3"} =
+        Refract.Target.find_process_library(os_pid, "libssl.so")
+
+  Supported targets:
     * `:none` - load without attaching
-    * `{:xdp, ifname_or_index}` / `{:xdp, ifname_or_index, opts}`
-    * `{:tcx, ifname_or_index, :ingress | :egress}` / with `opts`
-    * `{:cgroup, path}` - direct Linux cgroup v2 directory path
-    * `{:systemd, unit_name}` - resolves a systemd unit's unified cgroup v2 path
-    * `{:pid, os_pid}` - resolves an OS PID's unified cgroup v2 path from `/proc/<pid>/cgroup`
-    * `{:tracepoint, category, name}` / `{:tracepoint, category, name, opts}`
+    * `:auto` - auto-attach via `bpf_program__attach` using ELF `SEC(...)` metadata
+    * `{:xdp, ifspec}` / `{:xdp, ifspec, opts}`
+    * `{:tcx, ifspec, :ingress | :egress}` / with `opts`
+    * `{:cgroup, path}` | `{:systemd, unit}` | `{:pid, os_pid}`
+    * `{:tracepoint, category, name}` / with `opts`
+    * `{:raw_tracepoint, name}` / with `opts`
+    * `{:kprobe | :kretprobe, fn_name}` / with `opts`
+    * `{:uprobe | :uretprobe, bin_path, sym_or_off}` / with `opts`
+    * `{:fentry | :fexit | :fmod_ret, fn_name}` / with `opts`
+    * `{:lsm, hook}` / with `opts`
+    * `{:freplace, target_prog_ref, fn_name}` / with `opts`
+    * `:iter` | `{:iter, opts}`
   """
+
+  alias Refract.Native
 
   @default_cgroup_root "/sys/fs/cgroup"
   @default_proc_root "/proc"
 
   @type ifspec :: String.t() | pos_integer()
   @type direction :: :ingress | :egress
+  @type sym_or_offset :: String.t() | non_neg_integer()
+  @type freplace_target ::
+          pos_integer()
+          | {reference(), String.t()}
+          | {pid() | atom(), atom() | String.t()}
+          | pid()
 
   @type t ::
           :none
+          | :auto
+          | :iter
+          | {:iter, keyword()}
           | {:xdp, ifspec()}
           | {:xdp, ifspec(), keyword()}
           | {:tcx, ifspec(), direction()}
@@ -31,6 +52,26 @@ defmodule Refract.Target do
           | {:pid, pos_integer()}
           | {:tracepoint, String.t(), String.t()}
           | {:tracepoint, String.t(), String.t(), keyword()}
+          | {:raw_tracepoint, String.t()}
+          | {:raw_tracepoint, String.t(), keyword()}
+          | {:kprobe, String.t()}
+          | {:kprobe, String.t(), keyword()}
+          | {:kretprobe, String.t()}
+          | {:kretprobe, String.t(), keyword()}
+          | {:uprobe, String.t(), sym_or_offset()}
+          | {:uprobe, String.t(), sym_or_offset(), keyword()}
+          | {:uretprobe, String.t(), sym_or_offset()}
+          | {:uretprobe, String.t(), sym_or_offset(), keyword()}
+          | {:fentry, String.t()}
+          | {:fentry, String.t(), keyword()}
+          | {:fexit, String.t()}
+          | {:fexit, String.t(), keyword()}
+          | {:fmod_ret, String.t()}
+          | {:fmod_ret, String.t(), keyword()}
+          | {:lsm, String.t()}
+          | {:lsm, String.t(), keyword()}
+          | {:freplace, freplace_target(), String.t()}
+          | {:freplace, freplace_target(), String.t(), keyword()}
 
   @doc """
   Resolves a high-level attachment target into a concrete kernel attach spec.
@@ -50,6 +91,17 @@ defmodule Refract.Target do
     case target do
       :none ->
         {:ok, :none}
+
+      :auto ->
+        {:ok, :auto}
+
+      :iter ->
+        {:ok, {:iter, []}}
+
+      {:iter, iter_opts} when is_list(iter_opts) ->
+        with :ok <- validate_keyword_opts(iter_opts, :invalid_iter_options) do
+          {:ok, {:iter, iter_opts}}
+        end
 
       {:xdp, ifspec} ->
         with :ok <- validate_ifspec(ifspec) do
@@ -93,6 +145,67 @@ defmodule Refract.Target do
              :ok <- validate_non_empty_cstr(name, {:invalid_tracepoint_name, name}),
              :ok <- validate_keyword_opts(tp_opts, :invalid_tracepoint_options) do
           {:ok, {:tracepoint, category, name, tp_opts}}
+        end
+
+      {:raw_tracepoint, name} ->
+        with :ok <- validate_non_empty_cstr(name, {:invalid_raw_tracepoint_name, name}) do
+          {:ok, {:raw_tracepoint, name}}
+        end
+
+      {:raw_tracepoint, name, rt_opts} when is_list(rt_opts) ->
+        with :ok <- validate_non_empty_cstr(name, {:invalid_raw_tracepoint_name, name}),
+             :ok <- validate_keyword_opts(rt_opts, :invalid_raw_tracepoint_options) do
+          {:ok, {:raw_tracepoint, name, rt_opts}}
+        end
+
+      {kind, fn_name} when kind in [:kprobe, :kretprobe] ->
+        with :ok <- validate_non_empty_cstr(fn_name, {:invalid_kprobe_target, fn_name}) do
+          {:ok, {kind, fn_name}}
+        end
+
+      {kind, fn_name, kp_opts} when kind in [:kprobe, :kretprobe] and is_list(kp_opts) ->
+        with :ok <- validate_non_empty_cstr(fn_name, {:invalid_kprobe_target, fn_name}),
+             :ok <- validate_keyword_opts(kp_opts, :invalid_kprobe_options) do
+          {:ok, {kind, fn_name, kp_opts}}
+        end
+
+      {kind, bin_path, sym_or_off} when kind in [:uprobe, :uretprobe] ->
+        with :ok <- validate_non_empty_cstr(bin_path, {:invalid_uprobe_binary, bin_path}),
+             :ok <- validate_uprobe_sym_or_off(sym_or_off) do
+          {:ok, {kind, bin_path, sym_or_off}}
+        end
+
+      {kind, bin_path, sym_or_off, up_opts} when kind in [:uprobe, :uretprobe] and is_list(up_opts) ->
+        with :ok <- validate_non_empty_cstr(bin_path, {:invalid_uprobe_binary, bin_path}),
+             :ok <- validate_uprobe_sym_or_off(sym_or_off),
+             :ok <- validate_keyword_opts(up_opts, :invalid_uprobe_options),
+             :ok <- validate_uprobe_pid_opt(Keyword.get(up_opts, :pid, -1)) do
+          {:ok, {kind, bin_path, sym_or_off, up_opts}}
+        end
+
+      {kind, fn_name} when kind in [:fentry, :fexit, :fmod_ret, :lsm] ->
+        with :ok <- validate_non_empty_cstr(fn_name, {:invalid_tracing_target, kind, fn_name}) do
+          {:ok, {kind, fn_name}}
+        end
+
+      {kind, fn_name, tr_opts}
+      when kind in [:fentry, :fexit, :fmod_ret, :lsm] and is_list(tr_opts) ->
+        with :ok <- validate_non_empty_cstr(fn_name, {:invalid_tracing_target, kind, fn_name}),
+             :ok <- validate_keyword_opts(tr_opts, :invalid_tracing_options) do
+          {:ok, {kind, fn_name, tr_opts}}
+        end
+
+      {:freplace, target_ref, fn_name} ->
+        with :ok <- validate_freplace_target_ref(target_ref),
+             :ok <- validate_non_empty_cstr(fn_name, {:invalid_freplace_func, fn_name}) do
+          {:ok, {:freplace, target_ref, fn_name}}
+        end
+
+      {:freplace, target_ref, fn_name, fr_opts} when is_list(fr_opts) ->
+        with :ok <- validate_freplace_target_ref(target_ref),
+             :ok <- validate_non_empty_cstr(fn_name, {:invalid_freplace_func, fn_name}),
+             :ok <- validate_keyword_opts(fr_opts, :invalid_freplace_options) do
+          {:ok, {:freplace, target_ref, fn_name, fr_opts}}
         end
 
       other ->
@@ -169,6 +282,9 @@ defmodule Refract.Target do
   """
   @spec target?(term()) :: boolean()
   def target?(:none), do: true
+  def target?(:auto), do: true
+  def target?(:iter), do: true
+  def target?({:iter, opts}) when is_list(opts), do: true
   def target?({:xdp, ifspec}) when is_binary(ifspec) or is_integer(ifspec), do: true
 
   def target?({:xdp, ifspec, opts})
@@ -193,7 +309,127 @@ defmodule Refract.Target do
       when is_binary(cat) and is_binary(name) and is_list(opts),
       do: true
 
+  def target?({:raw_tracepoint, name}) when is_binary(name), do: true
+  def target?({:raw_tracepoint, name, opts}) when is_binary(name) and is_list(opts), do: true
+
+  def target?({kind, fn_name})
+      when kind in [:kprobe, :kretprobe, :fentry, :fexit, :fmod_ret, :lsm] and
+             is_binary(fn_name),
+      do: true
+
+  def target?({kind, fn_name, opts})
+      when kind in [:kprobe, :kretprobe, :fentry, :fexit, :fmod_ret, :lsm] and
+             is_binary(fn_name) and is_list(opts),
+      do: true
+
+  def target?({kind, bin_path, sym_or_off})
+      when kind in [:uprobe, :uretprobe] and is_binary(bin_path) and
+             (is_binary(sym_or_off) or is_integer(sym_or_off)),
+      do: true
+
+  def target?({kind, bin_path, sym_or_off, opts})
+      when kind in [:uprobe, :uretprobe] and is_binary(bin_path) and
+             (is_binary(sym_or_off) or is_integer(sym_or_off)) and is_list(opts),
+      do: true
+
+  def target?({:freplace, _target_ref, fn_name}) when is_binary(fn_name), do: true
+
+  def target?({:freplace, _target_ref, fn_name, opts})
+      when is_binary(fn_name) and is_list(opts),
+      do: true
+
   def target?(_), do: false
+
+  @doc """
+  Returns pre-load `bpf_program__set_attach_target` parameters for targets that
+  require setting a BTF or `freplace` target before `bpf_object__load`.
+
+      {:ok, {0, "tcp_v4_connect"}} = Refract.Target.preload_attach_target({:fentry, "tcp_v4_connect"})
+      :none = Refract.Target.preload_attach_target({:kprobe, "do_sys_openat2"})
+  """
+  @spec preload_attach_target(term()) :: {:ok, {non_neg_integer(), String.t()}} | :none | {:error, term()}
+  def preload_attach_target({kind, fn_name})
+      when kind in [:fentry, :fexit, :fmod_ret, :lsm] and is_binary(fn_name) do
+    {:ok, {0, fn_name}}
+  end
+
+  def preload_attach_target({kind, fn_name, _opts})
+      when kind in [:fentry, :fexit, :fmod_ret, :lsm] and is_binary(fn_name) do
+    {:ok, {0, fn_name}}
+  end
+
+  def preload_attach_target({:freplace, target_ref, fn_name}) when is_binary(fn_name) do
+    with {:ok, prog_fd} <- resolve_freplace_prog_fd(target_ref) do
+      {:ok, {prog_fd, fn_name}}
+    end
+  end
+
+  def preload_attach_target({:freplace, target_ref, fn_name, _opts}) when is_binary(fn_name) do
+    with {:ok, prog_fd} <- resolve_freplace_prog_fd(target_ref) do
+      {:ok, {prog_fd, fn_name}}
+    end
+  end
+
+  def preload_attach_target(_other), do: :none
+
+  @doc """
+  Locates the full mapped path of a shared library loaded by `os_pid` (or `:self`)
+  by parsing `/proc/<pid>/maps`.
+
+      {:ok, "/lib/aarch64-linux-gnu/libssl.so.3"} =
+        Refract.Target.find_process_library(pid, "libssl.so")
+  """
+  @spec find_process_library(pos_integer() | :self, String.t() | Regex.t(), keyword()) ::
+          {:ok, String.t()} | {:error, term()}
+  def find_process_library(os_pid, lib_prefix, opts \\ []) when is_list(opts) do
+    with {:ok, pid_segment} <- normalize_proc_pid(os_pid),
+         :ok <- validate_lib_matcher(lib_prefix) do
+      proc_root = Keyword.get(opts, :proc_root, @default_proc_root)
+      read_file = Keyword.get(opts, :read_file, &File.read/1)
+      maps_path = Path.join([proc_root, pid_segment, "maps"])
+
+      case read_file.(maps_path) do
+        {:ok, content} ->
+          case parse_proc_maps_library(content, lib_prefix) do
+            {:ok, full_path} -> {:ok, full_path}
+            :not_found -> {:error, {:library_not_found, os_pid, lib_prefix}}
+          end
+
+        {:error, :enoent} ->
+          {:error, {:pid_not_found, os_pid}}
+
+        {:error, reason} ->
+          {:error, {:proc_maps_error, os_pid, reason}}
+      end
+    end
+  end
+
+  @doc """
+  Parses `/proc/<pid>/maps` text and returns `{:ok, full_path}` for the first
+  mapped file whose basename starts with `lib_prefix` (or matches regex), or
+  `:not_found`.
+  """
+  @spec parse_proc_maps_library(binary(), String.t() | Regex.t()) ::
+          {:ok, String.t()} | :not_found
+  def parse_proc_maps_library(content, lib_prefix) when is_binary(content) do
+    content
+    |> String.split("\n")
+    |> Enum.find_value(:not_found, fn raw_line ->
+      case extract_maps_pathname(raw_line) do
+        nil ->
+          nil
+
+        path ->
+          base = Path.basename(path)
+
+          if matches_lib_prefix?(base, lib_prefix) do
+            {:ok, path}
+          else
+            nil
+          end
+      end
+    end)
+  end
 
   @doc """
   Returns `true` if `list` is a non-empty list of attachment targets
@@ -349,5 +585,75 @@ defmodule Refract.Target do
     byte_size(path) > 0 and
       :binary.match(path, <<0>>) == :nomatch and
       not Enum.any?(String.split(path, "/"), &(&1 == ".."))
+  end
+
+  defp validate_uprobe_sym_or_off(off) when is_integer(off) and off >= 0, do: :ok
+
+  defp validate_uprobe_sym_or_off(sym) when is_binary(sym) do
+    validate_non_empty_cstr(sym, {:invalid_uprobe_symbol, sym})
+  end
+
+  defp validate_uprobe_sym_or_off(other), do: {:error, {:invalid_uprobe_symbol, other}}
+
+  defp validate_uprobe_pid_opt(:self), do: :ok
+  defp validate_uprobe_pid_opt(pid) when is_integer(pid) and pid >= -1, do: :ok
+  defp validate_uprobe_pid_opt(other), do: {:error, {:invalid_uprobe_pid, other}}
+
+  defp validate_freplace_target_ref(fd) when is_integer(fd) and fd > 0, do: :ok
+  defp validate_freplace_target_ref({obj, prog}) when is_reference(obj) and is_binary(prog), do: :ok
+  defp validate_freplace_target_ref({srv, prog})
+       when (is_pid(srv) or is_atom(srv)) and (is_atom(prog) or is_binary(prog)),
+       do: :ok
+  defp validate_freplace_target_ref(srv) when is_pid(srv), do: :ok
+  defp validate_freplace_target_ref(other), do: {:error, {:invalid_freplace_target, other}}
+
+  defp resolve_freplace_prog_fd(fd) when is_integer(fd) and fd > 0, do: {:ok, fd}
+
+  defp resolve_freplace_prog_fd({obj, prog_name})
+       when is_reference(obj) and is_binary(prog_name) do
+    Native.prog_fd(obj, prog_name)
+  end
+
+  defp resolve_freplace_prog_fd({server, prog_or_hook})
+       when (is_pid(server) or is_atom(server)) and (is_atom(prog_or_hook) or is_binary(prog_or_hook)) do
+    Refract.Server.prog_fd(server, prog_or_hook)
+  end
+
+  defp resolve_freplace_prog_fd(server) when is_pid(server) do
+    Refract.Server.prog_fd(server, nil)
+  end
+
+  defp resolve_freplace_prog_fd(other), do: {:error, {:invalid_freplace_target, other}}
+
+  defp normalize_proc_pid(:self), do: {:ok, "self"}
+  defp normalize_proc_pid(pid) when is_integer(pid) and pid > 0, do: {:ok, Integer.to_string(pid)}
+  defp normalize_proc_pid(other), do: {:error, {:invalid_pid, other}}
+
+  defp validate_lib_matcher(prefix) when is_binary(prefix) and byte_size(prefix) > 0, do: :ok
+  defp validate_lib_matcher(%Regex{}), do: :ok
+  defp validate_lib_matcher(other), do: {:error, {:invalid_library_prefix, other}}
+
+  defp extract_maps_pathname(raw_line) do
+    line = String.trim_trailing(raw_line, "\r")
+
+    case String.split(line, ~r/\s+/, parts: 6, trim: true) do
+      [_addr, _perms, _off, _dev, _inode, pathname] ->
+        if String.starts_with?(pathname, "/") and not String.ends_with?(pathname, " (deleted)") do
+          pathname
+        else
+          nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp matches_lib_prefix?(base, prefix) when is_binary(prefix) do
+    String.starts_with?(base, prefix)
+  end
+
+  defp matches_lib_prefix?(base, %Regex{} = rx) do
+    Regex.match?(rx, base)
   end
 end

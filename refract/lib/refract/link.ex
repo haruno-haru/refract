@@ -1,27 +1,51 @@
 defmodule Refract.Link do
   @moduledoc """
-  Attachment, atomic program hot-swap, introspection, and teardown of kernel
-  `bpf_link` resources.
+  Attachment, atomic program hot-swap, iterator reads, introspection, and
+  teardown of kernel `bpf_link` resources.
+
+      {:ok, link} = Refract.Link.attach_auto(obj, "on_tcp_connect")
+      {:ok, link} = Refract.Link.attach_uprobe(obj, "on_ssl_write", libssl, "SSL_write")
+      {:ok, data} = Refract.Link.read_iter(iter_link)
   """
 
   alias Refract.Native
   alias Refract.Target
 
-  @doc """
-  Attaches a loaded program according to an attach specification:
+  @default_iter_max_bytes 4 * 1024 * 1024
+  @max_iter_max_bytes 64 * 1024 * 1024
+  @atomic_updatable_link_types [:xdp, :tcx, :cgroup, :netkit, :netns, :sockmap]
 
-    * `:none` -> `{:ok, nil}`
-    * `{:xdp, ifname_or_index}`
-    * `{:xdp, ifname_or_index, opts}`
-    * `{:tcx, ifname_or_index, :ingress | :egress}`
-    * `{:tcx, ifname_or_index, :ingress | :egress, opts}`
-    * `{:cgroup, cgroup_path}`
-    * `{:systemd, unit_name}` (resolves unified cgroup v2 path)
-    * `{:pid, os_pid}` (resolves unified cgroup v2 path from `/proc/<pid>/cgroup`)
-    * `{:tracepoint, category, name}`
-    * `{:tracepoint, category, name, opts}`
+  @doc """
+  Returns `true` if `link_type` supports atomic in-place `BPF_LINK_UPDATE` in
+  the Linux kernel (`:xdp`, `:tcx`, `:cgroup`, `:netkit`, `:netns`, `:sockmap`).
+
+      true = Refract.Link.supports_atomic_update?(:tcx)
+      false = Refract.Link.supports_atomic_update?(:perf_event)
+      false = Refract.Link.supports_atomic_update?(:tracing)
+  """
+  @spec supports_atomic_update?(atom()) :: boolean()
+  def supports_atomic_update?(link_type) when is_atom(link_type) do
+    link_type in @atomic_updatable_link_types
+  end
+
+  def supports_atomic_update?(_), do: false
+
+  @doc """
+  Attaches a loaded program according to a `Refract.Target` specification.
   """
   def attach(_object, _prog_name, :none), do: {:ok, nil}
+
+  def attach(object, prog_name, :auto) do
+    attach_auto(object, prog_name)
+  end
+
+  def attach(object, prog_name, :iter) do
+    attach_auto(object, prog_name)
+  end
+
+  def attach(object, prog_name, {:iter, opts}) when is_list(opts) do
+    attach_auto(object, prog_name)
+  end
 
   def attach(object, prog_name, {:xdp, ifspec}) do
     attach_xdp(object, prog_name, ifspec)
@@ -63,6 +87,64 @@ defmodule Refract.Link do
 
   def attach(object, prog_name, {:tracepoint, category, name, opts}) when is_list(opts) do
     attach_tracepoint(object, prog_name, category, name)
+  end
+
+  def attach(object, prog_name, {:raw_tracepoint, name}) do
+    attach_raw_tracepoint(object, prog_name, name)
+  end
+
+  def attach(object, prog_name, {:raw_tracepoint, name, opts}) when is_list(opts) do
+    attach_raw_tracepoint(object, prog_name, name)
+  end
+
+  def attach(object, prog_name, {:kprobe, func_name}) do
+    attach_kprobe(object, prog_name, func_name, [])
+  end
+
+  def attach(object, prog_name, {:kprobe, func_name, opts}) when is_list(opts) do
+    attach_kprobe(object, prog_name, func_name, opts)
+  end
+
+  def attach(object, prog_name, {:kretprobe, func_name}) do
+    attach_kprobe(object, prog_name, func_name, retprobe: true)
+  end
+
+  def attach(object, prog_name, {:kretprobe, func_name, opts}) when is_list(opts) do
+    attach_kprobe(object, prog_name, func_name, Keyword.put(opts, :retprobe, true))
+  end
+
+  def attach(object, prog_name, {:uprobe, bin_path, sym_or_off}) do
+    attach_uprobe(object, prog_name, bin_path, sym_or_off, [])
+  end
+
+  def attach(object, prog_name, {:uprobe, bin_path, sym_or_off, opts}) when is_list(opts) do
+    attach_uprobe(object, prog_name, bin_path, sym_or_off, opts)
+  end
+
+  def attach(object, prog_name, {:uretprobe, bin_path, sym_or_off}) do
+    attach_uprobe(object, prog_name, bin_path, sym_or_off, retprobe: true)
+  end
+
+  def attach(object, prog_name, {:uretprobe, bin_path, sym_or_off, opts}) when is_list(opts) do
+    attach_uprobe(object, prog_name, bin_path, sym_or_off, Keyword.put(opts, :retprobe, true))
+  end
+
+  def attach(object, prog_name, {kind, _fn_name})
+      when kind in [:fentry, :fexit, :fmod_ret, :lsm] do
+    attach_auto(object, prog_name)
+  end
+
+  def attach(object, prog_name, {kind, _fn_name, opts})
+      when kind in [:fentry, :fexit, :fmod_ret, :lsm] and is_list(opts) do
+    attach_auto(object, prog_name)
+  end
+
+  def attach(object, prog_name, {:freplace, _target_ref, _fn_name}) do
+    attach_auto(object, prog_name)
+  end
+
+  def attach(object, prog_name, {:freplace, _target_ref, _fn_name, opts}) when is_list(opts) do
+    attach_auto(object, prog_name)
   end
 
   @doc """
@@ -198,6 +280,100 @@ defmodule Refract.Link do
   end
 
   @doc """
+  Auto-attaches a loaded program via `bpf_program__attach` using its ELF
+  section declaration (`kprobe/`, `kretprobe/`, `uprobe/`, `fentry/`, `fexit/`,
+  `fmod_ret/`, `lsm/`, `tracepoint/`, `raw_tp/`, `tp_btf/`, `iter/`, `freplace/`).
+
+      {:ok, link} = Refract.Link.attach_auto(obj, "on_tcp_connect")
+  """
+  def attach_auto(object, prog_name) when is_binary(prog_name) do
+    Native.attach_auto(object, prog_name)
+  end
+
+  @doc """
+  Attaches a kprobe or kretprobe program to kernel symbol `func_name`.
+
+      {:ok, link} = Refract.Link.attach_kprobe(obj, "kp_open", "do_sys_openat2")
+      {:ok, link} = Refract.Link.attach_kprobe(obj, "krp_open", "do_sys_openat2", retprobe: true)
+
+  Options:
+    * `:retprobe` - boolean (default `false`)
+    * `:offset` - non-negative integer byte offset into `func_name` (default `0`)
+    * `:bpf_cookie` - non-negative 64-bit integer cookie (default `0`)
+  """
+  def attach_kprobe(object, prog_name, func_name, opts \\ [])
+      when is_binary(prog_name) and is_binary(func_name) and is_list(opts) do
+    with :ok <- validate_non_empty_cstr(func_name, {:invalid_kprobe_target, func_name}),
+         {:ok, opts_map} <- normalize_kprobe_opts(opts) do
+      Native.attach_kprobe(object, prog_name, func_name, opts_map)
+    end
+  end
+
+  @doc """
+  Attaches a uprobe or uretprobe program to `binary_path` at ELF symbol name
+  or byte offset `sym_or_off`.
+
+      {:ok, link} = Refract.Link.attach_uprobe(obj, "up_ssl", "/lib/libssl.so.3", "SSL_write")
+      {:ok, link} = Refract.Link.attach_uprobe(obj, "up_fn", "/usr/bin/app", 0x1234, pid: 4321)
+
+  Options:
+    * `:pid` - `-1` (all processes, default), `:self` (`0`), or OS PID `> 0`
+    * `:retprobe` - boolean (default `false`)
+    * `:func_offset` - additional byte offset when `sym_or_off` is a symbol name (default `0`)
+    * `:ref_ctr_offset` - optional USDT semaphore offset (default `0`)
+    * `:bpf_cookie` - non-negative 64-bit integer cookie (default `0`)
+  """
+  def attach_uprobe(object, prog_name, binary_path, sym_or_off, opts \\ [])
+      when is_binary(prog_name) and is_binary(binary_path) and is_list(opts) do
+    with :ok <- validate_non_empty_cstr(binary_path, {:invalid_uprobe_binary, binary_path}),
+         {:ok, {pid, opts_map}} <- normalize_uprobe_opts(sym_or_off, opts) do
+      Native.attach_uprobe(object, prog_name, pid, binary_path, opts_map)
+    end
+  end
+
+  @doc """
+  Attaches a raw tracepoint program to `tp_name` via
+  `bpf_program__attach_raw_tracepoint`.
+
+      {:ok, link} = Refract.Link.attach_raw_tracepoint(obj, "rtp_sched", "sched_switch")
+  """
+  def attach_raw_tracepoint(object, prog_name, tp_name)
+      when is_binary(prog_name) and is_binary(tp_name) do
+    with :ok <- validate_non_empty_cstr(tp_name, {:invalid_raw_tracepoint_name, tp_name}) do
+      Native.attach_raw_tracepoint(object, prog_name, tp_name)
+    end
+  end
+
+  @doc """
+  Configures a program's attach target prior to `bpf_object__load` via
+  `bpf_program__set_attach_target`.
+
+  Pass `target_prog_fd = 0` for kernel BTF hooks (`fentry`, `fexit`,
+  `fmod_ret`, `lsm`) or a positive target program FD for `freplace`.
+
+      :ok = Refract.Link.set_attach_target(obj, "my_fentry", 0, "tcp_v4_connect")
+  """
+  def set_attach_target(object, prog_name, target_prog_fd, attach_func_name)
+      when is_binary(prog_name) and is_integer(target_prog_fd) and target_prog_fd >= 0 and
+             is_binary(attach_func_name) do
+    with :ok <- validate_non_empty_cstr(attach_func_name, {:invalid_attach_func, attach_func_name}) do
+      Native.prog_set_attach_target(object, prog_name, target_prog_fd, attach_func_name)
+    end
+  end
+
+  @doc """
+  Creates a BPF iterator stream (`bpf_iter_create`) on an attached `iter` link
+  and reads up to `:max_bytes` (default `4 MiB`, max `64 MiB`).
+
+      {:ok, output_bin} = Refract.Link.read_iter(iter_link, max_bytes: 1_048_576)
+  """
+  def read_iter(link, opts \\ []) when is_list(opts) do
+    with {:ok, max_bytes} <- normalize_iter_opts(opts) do
+      Native.link_read_iter(link, max_bytes)
+    end
+  end
+
+  @doc """
   Atomically replaces the program attached to an active `bpf_link` via
   `BPF_LINK_UPDATE`.
   """
@@ -304,6 +480,96 @@ defmodule Refract.Link do
       nil -> :ok
       {bad_key, _} -> {:error, {err_tag, bad_key}}
       bad -> {:error, {err_tag, bad}}
+    end
+  end
+
+  defp validate_non_empty_cstr(str, err) when is_binary(str) do
+    if byte_size(str) > 0 and :binary.match(str, <<0>>) == :nomatch do
+      :ok
+    else
+      {:error, err}
+    end
+  end
+
+  defp normalize_kprobe_opts(opts) do
+    with :ok <- check_allowed_keys(opts, [:retprobe, :offset, :bpf_cookie], :invalid_kprobe_option),
+         retprobe = Keyword.get(opts, :retprobe, false),
+         true <- is_boolean(retprobe) || {:error, {:invalid_kprobe_option, :retprobe}},
+         offset = Keyword.get(opts, :offset, 0),
+         true <- (is_integer(offset) and offset >= 0) || {:error, {:invalid_kprobe_option, :offset}},
+         cookie = Keyword.get(opts, :bpf_cookie, 0),
+         true <-
+           (is_integer(cookie) and cookie >= 0) || {:error, {:invalid_kprobe_option, :bpf_cookie}} do
+      {:ok, %{retprobe: retprobe, offset: offset, bpf_cookie: cookie}}
+    else
+      {:error, _} = err -> err
+    end
+  end
+
+  defp normalize_uprobe_opts(sym_or_off, opts) do
+    allowed = [:pid, :retprobe, :func_offset, :ref_ctr_offset, :bpf_cookie]
+
+    with :ok <- check_allowed_keys(opts, allowed, :invalid_uprobe_option),
+         {:ok, pid} <- normalize_uprobe_pid(Keyword.get(opts, :pid, -1)),
+         {:ok, func_name, func_offset} <- normalize_uprobe_sym_or_off(sym_or_off, opts),
+         retprobe = Keyword.get(opts, :retprobe, false),
+         true <- is_boolean(retprobe) || {:error, {:invalid_uprobe_option, :retprobe}},
+         ref_ctr = Keyword.get(opts, :ref_ctr_offset, 0),
+         true <-
+           (is_integer(ref_ctr) and ref_ctr >= 0) ||
+             {:error, {:invalid_uprobe_option, :ref_ctr_offset}},
+         cookie = Keyword.get(opts, :bpf_cookie, 0),
+         true <-
+           (is_integer(cookie) and cookie >= 0) || {:error, {:invalid_uprobe_option, :bpf_cookie}} do
+      map = %{
+        retprobe: retprobe,
+        func_name: func_name,
+        func_offset: func_offset,
+        ref_ctr_offset: ref_ctr,
+        bpf_cookie: cookie
+      }
+
+      {:ok, {pid, map}}
+    else
+      {:error, _} = err -> err
+    end
+  end
+
+  defp normalize_uprobe_pid(:self), do: {:ok, 0}
+  defp normalize_uprobe_pid(pid) when is_integer(pid) and pid >= -1, do: {:ok, pid}
+  defp normalize_uprobe_pid(other), do: {:error, {:invalid_uprobe_pid, other}}
+
+  defp normalize_uprobe_sym_or_off(sym, opts) when is_binary(sym) do
+    with :ok <- validate_non_empty_cstr(sym, {:invalid_uprobe_symbol, sym}) do
+      extra_off = Keyword.get(opts, :func_offset, 0)
+
+      if is_integer(extra_off) and extra_off >= 0 do
+        {:ok, sym, extra_off}
+      else
+        {:error, {:invalid_uprobe_option, :func_offset}}
+      end
+    end
+  end
+
+  defp normalize_uprobe_sym_or_off(off, opts) when is_integer(off) and off >= 0 do
+    if Keyword.has_key?(opts, :func_offset) do
+      {:error, {:invalid_uprobe_option, :func_offset}}
+    else
+      {:ok, nil, off}
+    end
+  end
+
+  defp normalize_uprobe_sym_or_off(other, _opts), do: {:error, {:invalid_uprobe_symbol, other}}
+
+  defp normalize_iter_opts(opts) do
+    with :ok <- check_allowed_keys(opts, [:max_bytes], :invalid_iter_option) do
+      max_bytes = Keyword.get(opts, :max_bytes, @default_iter_max_bytes)
+
+      if is_integer(max_bytes) and max_bytes >= 1 and max_bytes <= @max_iter_max_bytes do
+        {:ok, max_bytes}
+      else
+        {:error, {:invalid_iter_max_bytes, max_bytes}}
+      end
     end
   end
 end

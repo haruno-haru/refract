@@ -139,6 +139,129 @@ defmodule Refract.Packet do
   end
 
   @doc """
+  Builds a raw TLS ClientHello record binary for testing SNI, ECH, PQ, and
+  segmented ClientHello handling.
+
+      payload = Refract.Packet.tls_client_hello_payload(sni: "evil.example.com")
+
+  Options:
+    * `:sni` - hostname string (or `nil` to omit the SNI extension)
+    * `:ech` - include TLS extension `0xFE0D` (default `false`)
+    * `:ech_before_sni` - place `0xFE0D` before `0x0000` (default `false`)
+    * `:extra_extensions` - list of `{type_u16, data_bin}` prepended before SNI
+    * `:trailing_extensions` - list of `{type_u16, data_bin}` appended after SNI
+    * `:omit_extensions_header` - omit the 2-byte extensions length when no
+      extensions are present (default `false`)
+    * `:split_before_sni` - truncate the TLS record just before the SNI
+      extension while keeping the full announced TLS record length (default `false`)
+    * `:truncate_to` - explicit maximum byte length of the returned TLS record
+  """
+  def tls_client_hello_payload(opts \\ []) when is_list(opts) do
+    sni = Keyword.get(opts, :sni)
+    ech? = Keyword.get(opts, :ech, false)
+    ech_before_sni? = Keyword.get(opts, :ech_before_sni, false)
+    extra_exts = Keyword.get(opts, :extra_extensions, [])
+    trailing_exts = Keyword.get(opts, :trailing_extensions, [])
+    omit_ext_hdr? = Keyword.get(opts, :omit_extensions_header, false)
+    split_before_sni? = Keyword.get(opts, :split_before_sni, false)
+    truncate_to = Keyword.get(opts, :truncate_to)
+
+    sni_ext =
+      if is_binary(sni) do
+        entry = <<0::8, byte_size(sni)::big-16, sni::binary>>
+        payload = <<byte_size(entry)::big-16, entry::binary>>
+        [{0x0000, payload}]
+      else
+        []
+      end
+
+    ech_ext =
+      if ech? do
+        # Minimal outer ECH extension payload (type 0xFE0D)
+        [{0xFE0D, <<0::8, 0x0001::big-16, 0x0001::big-16, 0x01::8, 0::big-16, 0::big-16>>}]
+      else
+        []
+      end
+
+    middle_exts =
+      if ech_before_sni? do
+        ech_ext ++ sni_ext
+      else
+        sni_ext ++ ech_ext
+      end
+
+    all_exts = extra_exts ++ middle_exts ++ trailing_exts
+
+    ext_bytes =
+      Enum.map(all_exts, fn {ext_type, ext_data} ->
+        <<ext_type::big-16, byte_size(ext_data)::big-16, ext_data::binary>>
+      end)
+      |> IO.iodata_to_binary()
+
+    prefix_exts_bytes =
+      (extra_exts ++ if(ech_before_sni?, do: ech_ext, else: []))
+      |> Enum.map(fn {ext_type, ext_data} ->
+        <<ext_type::big-16, byte_size(ext_data)::big-16, ext_data::binary>>
+      end)
+      |> IO.iodata_to_binary()
+
+    ext_block =
+      if all_exts == [] and omit_ext_hdr? do
+        <<>>
+      else
+        <<byte_size(ext_bytes)::big-16, ext_bytes::binary>>
+      end
+
+    random = :binary.copy(<<0x42>>, 32)
+    session_id = <<32::8, :binary.copy(<<0x11>>, 32)::binary>>
+    cipher_suites = <<6::big-16, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03>>
+    compression = <<1::8, 0::8>>
+
+    ch_head =
+      <<0x03, 0x03, random::binary, session_id::binary, cipher_suites::binary,
+        compression::binary>>
+
+    ch_body = ch_head <> ext_block
+    handshake = <<0x01::8, byte_size(ch_body)::big-24, ch_body::binary>>
+    record = <<0x16::8, 0x03::8, 0x01::8, byte_size(handshake)::big-16, handshake::binary>>
+
+    record =
+      if split_before_sni? do
+        # Cut right before the SNI extension (after 5B record + 4B handshake + ch_head + 2B ext_len + prefix_exts)
+        cut = min(5 + 4 + byte_size(ch_head) + 2 + byte_size(prefix_exts_bytes), byte_size(record))
+        binary_part(record, 0, cut)
+      else
+        record
+      end
+
+    if is_integer(truncate_to) and truncate_to >= 0 do
+      binary_part(record, 0, min(truncate_to, byte_size(record)))
+    else
+      record
+    end
+  end
+
+  @doc """
+  Builds an Ethernet + IPv4 + TCP packet carrying a TLS ClientHello payload.
+
+      pkt = Refract.Packet.tls_client_hello(sni: "evil.example.com")
+
+  Accepts all `tcp/1` options (`:flags` defaults to `0x18` PSH+ACK, `:dport`
+  defaults to `443`) plus all `tls_client_hello_payload/1` options (`:sni`,
+  `:ech`, `:ech_before_sni`, `:extra_extensions`, `:trailing_extensions`,
+  `:split_before_sni`, `:truncate_to`).
+  """
+  def tls_client_hello(opts \\ []) when is_list(opts) do
+    payload = tls_client_hello_payload(opts)
+
+    opts
+    |> Keyword.put_new(:flags, 0x18)
+    |> Keyword.put_new(:dport, 443)
+    |> Keyword.put(:payload, payload)
+    |> tcp()
+  end
+
+  @doc """
   Returns a raw packet binary or constructs a zero-filled raw frame of `:size`
   bytes (optionally overriding `:ethertype` when `size >= 14`).
   """

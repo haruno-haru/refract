@@ -221,8 +221,115 @@ defmodule Refract.Probe do
     |> check_memlock(caps, ver, ver_str)
   end
 
+  defp evaluate_linux_feature(caps, feat) when feat in [:kprobe, :uprobe] do
+    ver = kernel_version(caps)
+    ver_str = format_version(ver)
+
+    []
+    |> check_cond(
+      version_at_least?(ver, {4, 1, 0}),
+      "#{feat} requires Linux >= 4.1 (detected #{ver_str}); upgrade kernel"
+    )
+    |> check_cond(
+      get_nested_bool(caps, [:progs, :kprobe], true),
+      "kprobe program type is not supported on Linux #{ver_str}"
+    )
+    |> check_trace_bpf_caps(caps)
+    |> check_memlock(caps, ver, ver_str)
+  end
+
+  defp evaluate_linux_feature(caps, feat) when feat in [:tracing, :fentry, :fexit, :fmod_ret, :iter] do
+    ver = kernel_version(caps)
+    ver_str = format_version(ver)
+
+    []
+    |> check_cond(
+      version_at_least?(ver, {5, 5, 0}),
+      "#{feat} requires Linux >= 5.5 (detected #{ver_str}); upgrade kernel"
+    )
+    |> check_cond(
+      Map.get(caps, :btf_available, false) == true,
+      "#{feat} requires kernel BTF (/sys/kernel/btf/vmlinux not readable)"
+    )
+    |> check_cond(
+      get_nested_bool(caps, [:progs, :tracing], true),
+      "tracing program type is not supported on Linux #{ver_str}"
+    )
+    |> check_trace_bpf_caps(caps)
+    |> check_memlock(caps, ver, ver_str)
+  end
+
+  defp evaluate_linux_feature(caps, :lsm) do
+    ver = kernel_version(caps)
+    ver_str = format_version(ver)
+
+    []
+    |> check_cond(
+      version_at_least?(ver, {5, 7, 0}),
+      "lsm requires Linux >= 5.7 (detected #{ver_str}); upgrade kernel"
+    )
+    |> check_cond(
+      Map.get(caps, :btf_available, false) == true,
+      "lsm requires kernel BTF (/sys/kernel/btf/vmlinux not readable)"
+    )
+    |> check_cond(
+      get_nested_bool(caps, [:progs, :lsm], false),
+      "BPF LSM is not enabled on Linux #{ver_str} (add \"bpf\" to kernel lsm= boot parameter)"
+    )
+    |> check_base_bpf_caps(caps)
+    |> check_memlock(caps, ver, ver_str)
+  end
+
+  defp evaluate_linux_feature(caps, :raw_tracepoint) do
+    ver = kernel_version(caps)
+    ver_str = format_version(ver)
+
+    []
+    |> check_cond(
+      version_at_least?(ver, {4, 17, 0}),
+      "raw_tracepoint requires Linux >= 4.17 (detected #{ver_str}); upgrade kernel"
+    )
+    |> check_cond(
+      get_nested_bool(caps, [:progs, :raw_tracepoint], true),
+      "raw_tracepoint program type is not supported on Linux #{ver_str}"
+    )
+    |> check_trace_bpf_caps(caps)
+    |> check_memlock(caps, ver, ver_str)
+  end
+
+  defp evaluate_linux_feature(caps, feat) when feat in [:ext, :freplace] do
+    ver = kernel_version(caps)
+    ver_str = format_version(ver)
+
+    []
+    |> check_cond(
+      version_at_least?(ver, {5, 6, 0}),
+      "#{feat} requires Linux >= 5.6 (detected #{ver_str}); upgrade kernel"
+    )
+    |> check_cond(
+      Map.get(caps, :btf_available, false) == true,
+      "#{feat} requires kernel BTF (/sys/kernel/btf/vmlinux not readable)"
+    )
+    |> check_cond(
+      get_nested_bool(caps, [:progs, :ext], true),
+      "ext (freplace) program type is not supported on Linux #{ver_str}"
+    )
+    |> check_base_bpf_caps(caps)
+    |> check_memlock(caps, ver, ver_str)
+  end
+
   defp evaluate_linux_feature(caps, map_feature)
-       when map_feature in [:ringbuf, :lpm_trie, :lru_hash, :percpu_array, :percpu_hash, :array, :hash] do
+       when map_feature in [
+              :ringbuf,
+              :lpm_trie,
+              :lru_hash,
+              :percpu_array,
+              :percpu_hash,
+              :prog_array,
+              :stack_trace,
+              :array,
+              :hash
+            ] do
     {req_ver, req_label} = map_min_version(map_feature)
     ver = kernel_version(caps)
     ver_str = format_version(ver)
@@ -325,6 +432,8 @@ defmodule Refract.Probe do
   defp map_min_version(:lru_hash), do: {{4, 10, 0}, "4.10"}
   defp map_min_version(:percpu_array), do: {{4, 6, 0}, "4.6"}
   defp map_min_version(:percpu_hash), do: {{4, 6, 0}, "4.6"}
+  defp map_min_version(:stack_trace), do: {{4, 6, 0}, "4.6"}
+  defp map_min_version(:prog_array), do: {{4, 2, 0}, "4.2"}
   defp map_min_version(:array), do: {{3, 19, 0}, "3.19"}
   defp map_min_version(:hash), do: {{3, 19, 0}, "3.19"}
 
@@ -471,13 +580,20 @@ defmodule Refract.Probe do
         percpu_array: false,
         percpu_hash: false,
         lpm_trie: false,
-        ringbuf: false
+        ringbuf: false,
+        prog_array: false,
+        stack_trace: false
       },
       progs: %{
         xdp: false,
         sched_cls: false,
         cgroup_skb: false,
-        tracepoint: false
+        tracepoint: false,
+        kprobe: false,
+        tracing: false,
+        lsm: false,
+        raw_tracepoint: false,
+        ext: false
       },
       links: %{
         xdp_link: false,

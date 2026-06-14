@@ -33,6 +33,16 @@ defmodule Refract.Native do
   def map_reuse_fd(_obj, _map_name, _fd_or_source), do: :erlang.nif_error(:nif_not_loaded)
   def object_load(_obj), do: :erlang.nif_error(:nif_not_loaded)
 
+  def prog_fd(_obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
+  def prog_set_autoload(_obj, _prog_name, _autoload), do: :erlang.nif_error(:nif_not_loaded)
+
+  def prog_set_attach_target(_obj, _prog_name, _target_prog_fd, _func_name),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def object_globals_info(_obj), do: :erlang.nif_error(:nif_not_loaded)
+  def map_initial_value(_obj, _map_name), do: :erlang.nif_error(:nif_not_loaded)
+  def map_set_initial_value(_obj, _map_name, _data), do: :erlang.nif_error(:nif_not_loaded)
+
   def attach_xdp(_obj, _prog_name, _ifindex), do: :erlang.nif_error(:nif_not_loaded)
   def attach_xdp_opts(_obj, _prog_name, _ifindex, _mode_or_flags),
     do: :erlang.nif_error(:nif_not_loaded)
@@ -44,6 +54,14 @@ defmodule Refract.Native do
 
   def attach_tracepoint(_obj, _prog_name, _category, _name), do: :erlang.nif_error(:nif_not_loaded)
   def attach_cgroup(_obj, _prog_name, _cgroup_path), do: :erlang.nif_error(:nif_not_loaded)
+  def attach_auto(_obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
+  def attach_kprobe(_obj, _prog_name, _func_name, _opts), do: :erlang.nif_error(:nif_not_loaded)
+
+  def attach_uprobe(_obj, _prog_name, _pid, _binary_path, _opts),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def attach_raw_tracepoint(_obj, _prog_name, _tp_name), do: :erlang.nif_error(:nif_not_loaded)
+  def link_read_iter(_link, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
 
   def link_update_program(_link, _obj, _prog_name), do: :erlang.nif_error(:nif_not_loaded)
   def link_destroy(_link), do: :erlang.nif_error(:nif_not_loaded)
@@ -75,6 +93,8 @@ defmodule Refract.Native do
   def pinned_map_lookup_percpu(_pmap, _key), do: :erlang.nif_error(:nif_not_loaded)
   def pinned_map_lookup_percpu_sum_u64(_pmap, _key), do: :erlang.nif_error(:nif_not_loaded)
   def pinned_map_update_percpu(_pmap, _key, _values, _flags), do: :erlang.nif_error(:nif_not_loaded)
+  def map_put_prog(_obj, _map_name, _slot, _prog_ref), do: :erlang.nif_error(:nif_not_loaded)
+  def pinned_map_put_prog(_pmap, _slot, _prog_ref), do: :erlang.nif_error(:nif_not_loaded)
 
   def map_lookup_batch(_obj, _map_name, _batch_size, _max_entries),
     do: :erlang.nif_error(:nif_not_loaded)

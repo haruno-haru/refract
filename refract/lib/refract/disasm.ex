@@ -15,6 +15,7 @@ defmodule Refract.Disasm do
     3 => "bpf_map_delete_elem",
     5 => "bpf_ktime_get_ns",
     14 => "bpf_get_current_pid_tgid",
+    26 => "bpf_skb_load_bytes",
     131 => "bpf_ringbuf_reserve",
     132 => "bpf_ringbuf_submit",
     133 => "bpf_ringbuf_discard"

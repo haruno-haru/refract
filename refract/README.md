@@ -168,6 +168,84 @@ IO.puts(Refract.disasm(compiled.elf, source_map: compiled.source_map))
 {:ok, _} = Refract.hot_swap(srv, compiled)
 ```
 
+## Example 5: Pure-Elixir TLS SNI Filtering (`Refract.Plugs.TLSSNI`)
+
+Zero-`clang` TLS ClientHello SNI filtering on `tcx` or `cgroup` hooks using reversed-FQDN `LPM_TRIE` (exact + arbitrary-depth `*.suffix` wildcards) and a 5-tuple `LRU_HASH` flow cache with `TCP SYN` invalidation:
+
+```elixir
+defmodule MyEdge.EgressSNI do
+  use Refract
+
+  blocklist :blocked_domains, type: :lpm_domain, max_entries: 10_000
+  counter   :sni_blocked
+  stream    :sni_alerts, ringbuf_kb: 256
+
+  tcx :egress, direction: :egress do
+    plug Refract.Plugs.TLSSNI,
+      domains: :blocked_domains,
+      mode: :blocklist,
+      ech_action: :pass,
+      split_action: :pass,
+      count: :sni_blocked,
+      emit: :sni_alerts
+
+    default :pass
+  end
+end
+
+# Simulate locally on macOS or verify :both parity on Linux
+res =
+  Refract.Test.run!(
+    MyEdge.EgressSNI,
+    :egress,
+    Refract.Packet.tls_client_hello(sni: "a.b.c.blocked.org"),
+    maps: %{blocked_domains: ["evil.example.com", "*.blocked.org"]}
+  )
+
+res.action
+#=> :drop
+
+# Attach live and add/remove rules at runtime
+{:ok, srv} = Refract.attach(MyEdge.EgressSNI, {:tcx, "eth0", :egress})
+:ok = Refract.map_put_domain(srv, "blocked_domains", "*.blocked.org")
+:ok = Refract.map_delete_domain(srv, "blocked_domains", "*.blocked.org")
+```
+
+For allowlist policies, declare `allowlist :allowed_domains, type: :lpm_domain` and pass `mode: :allowlist, ech_action: :drop, split_action: :drop`.
+
+## Example 6: Tracing, Probes, BTF Globals, Tail Calls, and Custom Compilers
+
+```elixir
+# Auto-attach fentry/kprobe/uprobe/LSM/iter objects with conditional autoload and BTF globals
+{:ok, srv} =
+  Refract.attach(
+    elf_or_mod,
+    :auto,
+    autoload: %{
+      "fentry_open" => {:when_supported, :fentry},
+      "kprobe_open" => {:when_unsupported, :fentry}
+    },
+    globals: %{max_pps: 25_000, enabled: true, target_comm: "curl"},
+    prog_arrays: %{"jump_table" => %{0 => "tail_v1"}},
+    swap_strategy: :overlap
+  )
+
+{:ok, true} = Refract.get_global(srv, :enabled)
+:ok = Refract.put_global(srv, :enabled, false)
+:ok = Refract.map_put_prog(srv, "jump_table", 0, "tail_v2")
+{:ok, iter_bytes} = Refract.read_iter(srv, max_bytes: 1_048_576)
+
+# Locate a shared library inside a running process for uprobe attachment
+{:ok, libssl} = Refract.Target.find_process_library(os_pid, "libssl.so")
+{:ok, up} = Refract.attach(uprobe_elf, {:uprobe, libssl, "SSL_write", pid: os_pid})
+
+# Pluggable compiler backend via @behaviour Refract.Compiler
+defmodule MyPolicy do
+  use Refract, compiler: MyCustomCompiler
+  ...
+end
+```
+
 ## Installation
 
 Add `:refract` to your list of dependencies in `mix.exs`:
@@ -184,34 +262,36 @@ end
 
 ## Features
 
-- **Unified Multi-Hook DSL & Fused `Refract.Plug` Compiler (`use Refract`)**: Compiles `xdp`, `tcx`, `cgroup` (`cgroup_skb/ingress`, `cgroup_skb/egress`), and `trace` hooks (with `scope ports:` blocks and tracepoint `pids:` filtering) into one `bpfel` ELF64 + BTF object with shared bounds-check fusion, 512-byte stack validation, and hidden `ringbuf_drops` counters.
-- **Policy-vs-Target Separation & OTP Supervision (`Refract.Target`, `Refract.Supervisor`, `Refract.Server`)**: Generated OTP `child_spec/1` and `start_link/1`, ergonomic target resolution (`:xdp`, `:tcx`, `:cgroup`, `:systemd`, `:pid`, `:tracepoint`), list-based `Refract.attach/1,2,3`, and automatic kernel link teardown via `Refract.detach/1` or process exit.
-- **Dual-Mode Testing & Diagnostics (`Refract.Sim`, `Refract.Test`, `Refract.Diagnostics`, `Refract.Disasm`)**: Pure-Elixir simulation on macOS/Linux, real Linux `BPF_PROG_TEST_RUN` parity checks, source-mapped kernel verifier diagnostics, and bytecode disassembly.
-- **Schema Codecs & Live Map Migration (`Refract.Schema`, `Refract.Migration`)**: Zero-padding packed binary codecs with automatic network endianness and transactional hot-swap map migration.
-- **Managed Atomic Runtime (`Refract.RingBuf`, `Refract.Link`, `Refract.Map`)**: C11 `libbpf` NIF with `BPF_LINK_UPDATE` hot-swap, safe XDP `exclusive` attach, TCX chain ordering, cgroup v2 link attach, `/sys/fs/bpf` pinning with zero-drop crash takeover, and bounded/packed `enif_select` ring buffers.
+- **Unified Multi-Hook DSL & Fused `Refract.Plug` Compiler (`use Refract`, `@behaviour Refract.Compiler`)**: Compiles `xdp`, `tcx`, `cgroup` (`cgroup_skb/ingress`, `cgroup_skb/egress`), and `trace` hooks (with `scope ports:`, `allowlist`/`blocklist`, pure-Elixir `Refract.Plugs.TLSSNI`, and pluggable compiler backends) into one `bpfel` ELF64 + BTF object with shared bounds-check fusion, 512-byte stack validation, and hidden `ringbuf_drops` counters.
+- **Policy-vs-Target Separation & OTP Supervision (`Refract.Target`, `Refract.Supervisor`, `Refract.Server`)**: Generated OTP `child_spec/1` and `start_link/1`, full `libbpf 1.5` target resolution (`:xdp`, `:tcx`, `:cgroup`, `:systemd`, `:pid`, `:tracepoint`, `:kprobe`, `:uprobe`, `:fentry`, `:fexit`, `:fmod_ret`, `:lsm`, `:raw_tracepoint`, `:freplace`, `:iter`, `:auto`), conditional `autoload:`, declarative `prog_arrays:`, `swap_strategy: :atomic | :overlap | :replace | :auto`, and automatic kernel link teardown.
+- **BTF Globals & Schema Codecs (`Refract.Globals`, `Refract.Schema`, `Refract.Migration`)**: Zero-padding packed codecs (`:bool`, `{:string, n}`, `{:array, elem, n}`, integers, `:ipv4`, `:be16`/`:be32`), BTF-driven `.rodata`/`.data`/`.bss` global configuration and live updates, and transactional hot-swap map migration.
+- **Dual-Mode Testing & Diagnostics (`Refract.Sim`, `Refract.Test`, `Refract.Diagnostics`, `Refract.Disasm`)**: Pure-Elixir simulation on macOS/Linux (including `Packet.tls_client_hello/1`), real Linux `BPF_PROG_TEST_RUN` parity checks, source-mapped kernel verifier diagnostics, and bytecode disassembly.
+- **Managed Atomic Runtime (`Refract.RingBuf`, `Refract.Link`, `Refract.Map`)**: C11 `libbpf` NIF with `BPF_LINK_UPDATE` hot-swap, `BPF_TOKEN` support, `PROG_ARRAY` tail-call updates, reversed-FQDN `LPM_TRIE` helpers, `/sys/fs/bpf` pinning with zero-drop crash takeover, and bounded/packed `enif_select` ring buffers.
 
 ## Module Layout
 
 ```text
-Refract                     Top-level facade (use Refract, attach/1..3, detach/1..2, hot_swap, debug/undebug, probe, test_run)
-|-- Refract.DSL             Compile-time use Refract macro DSL, scope blocks, AOT ELF embedding, OTP child_spec/1
-|-- Refract.Target          Ergonomic target resolution (:xdp, :tcx, :cgroup, :systemd, :pid, :tracepoint)
+Refract                     Top-level facade (use Refract, attach/1..3, detach, hot_swap, globals, tail calls, iter, debug, probe, test_run)
+|-- Refract.DSL             Compile-time use Refract macro DSL, allowlist/blocklist, scope blocks, AOT ELF embedding, OTP child_spec/1
+|-- Refract.Compiler        @behaviour Refract.Compiler for pluggable compiler backends
+|-- Refract.Compiler.Pure   Zero-clang Elixir eBPF ISA v3 + ELF64 + .BTF + .BTF.ext compiler
+|-- Refract.Globals         BTF-driven .rodata/.data/.bss global variable discovery, pre-load patching, and live reads/writes
+|-- Refract.Target          Target resolution (:xdp, :tcx, :cgroup, :systemd, :pid, :kprobe, :uprobe, :fentry, :lsm, :freplace, :iter, :auto)
 |-- Refract.Supervisor      Standard OTP Supervisor for multi-policy and multi-target trees
 |-- Refract.IR              Multi-program IR, header fusion analysis, stack & budget safety checks
-|-- Refract.Plug            Fused compile-time plug behaviour and built-in Refract.Plugs.*
-|-- Refract.Compiler.Pure   Zero-clang Elixir eBPF ISA v3 + ELF64 + .BTF + .BTF.ext compiler
-|-- Refract.Schema          Packed binary codecs, network endianness, and map layout fingerprints
+|-- Refract.Plug            Fused compile-time plug behaviour and built-in Refract.Plugs.* (including Refract.Plugs.TLSSNI)
+|-- Refract.Schema          Packed binary codecs (:bool, {:string, n}, {:array, t, n}, scalars, IPv4), endianness, and fingerprints
 |-- Refract.Migration       Transactional hot-swap map migration planner and executor
 |-- Refract.Sim             Pure-Elixir macOS/Linux IR simulator
 |-- Refract.Test            Dual-mode Sim + Linux BPF_PROG_TEST_RUN harness
 |-- Refract.TestRun         Direct Linux BPF_PROG_TEST_RUN wrapper
-|-- Refract.Packet          Ethernet/IPv4/UDP/TCP packet builders, CIDR/LPM keys, event codecs
-|-- Refract.Probe           Kernel version, BTF/JIT, privilege, and feature probing
+|-- Refract.Packet          Ethernet/IPv4/UDP/TCP/TLS ClientHello packet builders, CIDR/LPM keys, event codecs
+|-- Refract.Probe           Kernel version, BTF/JIT, LSM, privilege, and feature probing
 |-- Refract.Diagnostics     Source-mapped Linux verifier error formatter
 |-- Refract.Disasm          eBPF ISA v3 disassembler
-|-- Refract.Server          OTP GenServer for multi-hook lifecycle, ringbuf, migration, and live debug
-|-- Refract.Map             Map CRUD, per-CPU lookup/sum/update, LPM CIDR helpers, dump/fill_ratio, pinning
-|-- Refract.Link            Safe XDP/TCX/cgroup/tracepoint attach, chain ordering, update_program, pinning
+|-- Refract.Server          OTP GenServer for multi-hook lifecycle, globals, autoload, tail calls, ringbuf, migration, and live debug
+|-- Refract.Map             Map CRUD, per-CPU lookup/sum/update, CIDR & reversed-FQDN LPM helpers, PROG_ARRAY, pinning
+|-- Refract.Link            Safe XDP/TCX/cgroup/tracepoint/kprobe/uprobe/tracing/LSM/iter attach, update_program, pinning
 |-- Refract.RingBuf         Bounded/packed enif_select ring buffer consumer and decoder
 |-- Refract.Telemetry       Runtime stats toggle, prog_info, prog_dump, and kernel ID listing
 `-- Refract.Native          Private NIF bindings to priv/refract_nif.so (c_src/refract_nif.c)

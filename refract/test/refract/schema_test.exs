@@ -486,4 +486,82 @@ defmodule Refract.SchemaTest do
       assert {:changed, %{type: {:lru_hash, :hash}}} = Schema.diff(v1, v_hash)
     end
   end
+
+  describe "bool, fixed NUL-terminated string, and fixed array types" do
+    test "encodes and decodes :bool" do
+      assert Schema.byte_size(:bool) == 1
+      assert {:ok, <<1>>} = Schema.encode(:bool, true)
+      assert {:ok, <<0>>} = Schema.encode(:bool, false)
+      assert {:ok, true} = Schema.decode(:bool, <<1>>)
+      assert {:ok, true} = Schema.decode(:bool, <<42>>)
+      assert {:ok, false} = Schema.decode(:bool, <<0>>)
+      assert {:error, {:invalid_value, :bool, 1}} = Schema.encode(:bool, 1)
+    end
+
+    test "encodes and decodes {:string, n} reserving at least one NUL byte" do
+      assert Schema.byte_size({:string, 16}) == 16
+      assert {:ok, encoded} = Schema.encode({:string, 16}, "curl")
+      assert byte_size(encoded) == 16
+      assert encoded == "curl" <> :binary.copy(<<0>>, 12)
+      assert {:ok, "curl"} = Schema.decode({:string, 16}, encoded)
+
+      # Trims at first NUL byte even if trailing garbage exists after NUL
+      assert {:ok, "ok"} = Schema.decode({:string, 8}, <<"ok", 0, "junk", 99>>)
+      assert {:ok, ""} = Schema.decode({:string, 4}, <<0, 0, 0, 0>>)
+
+      # Exact n - 1 characters succeeds; n characters rejected
+      assert {:ok, max_bin} = Schema.encode({:string, 5}, "abcd")
+      assert max_bin == <<"abcd", 0>>
+      assert {:error, {:string_too_long, 5, 4}} = Schema.encode({:string, 5}, "abcde")
+      assert {:error, :embedded_nul} = Schema.encode({:string, 8}, <<"ab", 0, "c">>)
+      assert {:error, {:invalid_value, {:string, 8}, 123}} = Schema.encode({:string, 8}, 123)
+      assert {:error, _} = Schema.compile({:string, 0})
+    end
+
+    test "encodes and decodes {:array, elem_type, n} with zero-fill" do
+      spec = {:array, :u16, 4}
+      assert Schema.byte_size(spec) == 8
+
+      assert {:ok, bin} = Schema.encode(spec, [80, 443])
+      assert bin == <<80::little-16, 443::little-16, 0::little-16, 0::little-16>>
+      assert {:ok, [80, 443, 0, 0]} = Schema.decode(spec, bin)
+
+      assert {:ok, full_bin} = Schema.encode(spec, [22, 80, 443, 8443])
+      assert {:ok, [22, 80, 443, 8443]} = Schema.decode(spec, full_bin)
+
+      assert {:error, {:array_too_long, 5, 4}} = Schema.encode(spec, [1, 2, 3, 4, 5])
+      assert {:error, {:invalid_array_value, ^spec, :not_a_list}} = Schema.encode(spec, :not_a_list)
+
+      # Nested arrays of big-endian ports and IPv4s
+      ip_arr = {:array, :ipv4, 2}
+      assert Schema.byte_size(ip_arr) == 8
+      assert {:ok, ip_bin} = Schema.encode(ip_arr, ["192.0.2.1"])
+      assert ip_bin == <<192, 0, 2, 1, 0, 0, 0, 0>>
+      assert {:ok, [{192, 0, 2, 1}, {0, 0, 0, 0}]} = Schema.decode(ip_arr, ip_bin)
+    end
+
+    test "supports :bool, {:string, n}, and {:array, elem, n} inside structs and distinct fingerprints" do
+      cfg_spec = [
+        enabled: :bool,
+        target_comm: {:string, 16},
+        ports: {:array, :be16, 3}
+      ]
+
+      assert Schema.byte_size(cfg_spec) == 1 + 16 + 6
+      assert {:ok, %{offset: 0, size: 1, type: :bool}} = Schema.field_offset(cfg_spec, :enabled)
+      assert {:ok, %{offset: 1, size: 16, type: {:string, 16}}} = Schema.field_offset(cfg_spec, :target_comm)
+      assert {:ok, %{offset: 17, size: 6, type: {:array, :be16, 3}}} = Schema.field_offset(cfg_spec, :ports)
+      assert {:ok, %{offset: 19, size: 2, type: :be16}} = Schema.field_offset(cfg_spec, [:ports, 1])
+
+      val = %{enabled: true, target_comm: "beam.smp", ports: [80, 443]}
+      assert {:ok, bin} = Schema.encode(cfg_spec, val)
+      assert {:ok, decoded} = Schema.decode(cfg_spec, bin)
+      assert decoded == %{enabled: true, target_comm: "beam.smp", ports: [80, 443, 0]}
+
+      # {:string, 16} and {:bytes, 16} have identical byte size but distinct fingerprints
+      assert Schema.compile!({:string, 16}).fingerprint != Schema.compile!({:bytes, 16}).fingerprint
+      assert Schema.compile!(:bool).fingerprint != Schema.compile!(:u8).fingerprint
+      assert Schema.compile!({:array, :u8, 4}).fingerprint != Schema.compile!({:bytes, 4}).fingerprint
+    end
+  end
 end

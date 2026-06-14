@@ -242,6 +242,99 @@ defmodule Refract.Map do
   end
 
   @doc """
+  Reads initial bytes of an internal map (`.rodata`, `.data`, `.bss`) before or
+  after load via `bpf_map__initial_value`.
+
+      {:ok, bin} = Refract.Map.initial_value(obj, ".rodata")
+  """
+  def initial_value(object, map_name) when is_binary(map_name) do
+    Native.map_initial_value(object, map_name)
+  end
+
+  @doc """
+  Overwrites initial bytes of an internal map (`.rodata`, `.data`, `.bss`)
+  prior to `bpf_object__load` via `bpf_map__set_initial_value`.
+
+      :ok = Refract.Map.set_initial_value(obj, ".rodata", patched_bin)
+  """
+  def set_initial_value(object, map_name, data) when is_binary(map_name) and is_binary(data) do
+    Native.map_set_initial_value(object, map_name, data)
+  end
+
+  @doc """
+  Inserts a program into a pinned `BPF_MAP_TYPE_PROG_ARRAY` tail-call slot.
+
+  `prog_ref` may be `{object, prog_name}` or a positive program FD integer.
+
+      :ok = Refract.Map.put_prog(pinned_progs, 0, {obj, "tail_handler"})
+  """
+  def put_prog(pinned_map, slot, prog_ref)
+      when is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
+    Native.pinned_map_put_prog(pinned_map, slot, normalize_prog_ref(nil, prog_ref))
+  end
+
+  @doc """
+  Inserts a program into a `BPF_MAP_TYPE_PROG_ARRAY` tail-call slot on `object`.
+
+  `prog_ref` may be a program name binary in `object`, `{other_obj, prog_name}`,
+  or a positive program FD integer.
+
+      :ok = Refract.Map.put_prog(obj, "jump_table", 0, "handle_v2")
+      :ok = Refract.Map.put_prog(obj, "jump_table", 1, {other_obj, "other_prog"})
+  """
+  def put_prog(object, map_name, slot, prog_ref)
+      when is_binary(map_name) and is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
+    Native.map_put_prog(object, map_name, slot, normalize_prog_ref(object, prog_ref))
+  end
+
+  @doc """
+  Removes a program from a pinned `BPF_MAP_TYPE_PROG_ARRAY` slot.
+  """
+  def delete_prog(pinned_map, slot) when is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
+    delete(pinned_map, <<slot::little-unsigned-32>>)
+  end
+
+  @doc """
+  Removes a program from a `BPF_MAP_TYPE_PROG_ARRAY` slot on `object`.
+  """
+  def delete_prog(object, map_name, slot)
+      when is_binary(map_name) and is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
+    delete(object, map_name, <<slot::little-unsigned-32>>)
+  end
+
+  @doc """
+  Reads the kernel program ID stored in a pinned `BPF_MAP_TYPE_PROG_ARRAY` slot.
+
+  Note: kernel `BPF_MAP_LOOKUP_ELEM` on a `PROG_ARRAY` returns `prog->aux->id`
+  (not a file descriptor).
+  """
+  def lookup_prog_id(pinned_map, slot)
+      when is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
+    with {:ok, <<prog_id::little-unsigned-32>>} <- lookup(pinned_map, <<slot::little-unsigned-32>>) do
+      {:ok, prog_id}
+    end
+  end
+
+  @doc """
+  Reads the kernel program ID stored in a `BPF_MAP_TYPE_PROG_ARRAY` slot on
+  `object`.
+
+      {:ok, prog_id} = Refract.Map.lookup_prog_id(obj, "jump_table", 0)
+  """
+  def lookup_prog_id(object, map_name, slot)
+      when is_binary(map_name) and is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
+    with {:ok, <<prog_id::little-unsigned-32>>} <-
+           lookup(object, map_name, <<slot::little-unsigned-32>>) do
+      {:ok, prog_id}
+    end
+  end
+
+  defp normalize_prog_ref(_obj, fd) when is_integer(fd), do: fd
+  defp normalize_prog_ref(_obj, {target_obj, pname}) when is_binary(pname), do: {target_obj, pname}
+  defp normalize_prog_ref(obj, pname) when is_binary(pname) and not is_nil(obj), do: {obj, pname}
+  defp normalize_prog_ref(_obj, other), do: other
+
+  @doc """
   Encodes an IPv4 CIDR string (e.g. `"10.0.0.0/8"`) or `{ip, prefix_len}` tuple
   into a Linux `BPF_MAP_TYPE_LPM_TRIE` 8-byte key binary
   (`<<prefix_len::32-little, a, b, c, d>>`), masking host bits cleanly.
@@ -350,6 +443,120 @@ defmodule Refract.Map do
   """
   def delete_cidr(object, map_name, cidr) when is_binary(map_name) do
     with {:ok, key_bin} <- encode_cidr_strict(cidr) do
+      delete(object, map_name, key_bin)
+    end
+  end
+
+  @doc """
+  Encodes an exact domain (`"evil.example.com"`) or wildcard domain
+  (`"*.blocked.org"`) into a 260-byte reversed-FQDN `BPF_MAP_TYPE_LPM_TRIE`
+  key (`<<prefixlen::32-little, data::binary-size(256)>>`).
+
+      # Exact domain: reversed + NUL, prefixlen = (len + 1) * 8
+      key = Refract.Map.lpm_domain_key("evil.example.com")
+
+      # Wildcard domain: reversed suffix + ".", prefixlen = len * 8
+      wild = Refract.Map.lpm_domain_key("*.blocked.org")
+
+  Raises `ArgumentError` on invalid RFC 1035 domain syntax or length > 253 bytes.
+  """
+  @spec lpm_domain_key(String.t()) :: <<_::2080>>
+  def lpm_domain_key(domain) do
+    case encode_lpm_domain_key(domain) do
+      {:ok, key_bin} -> key_bin
+      {:error, reason} -> raise ArgumentError, "invalid LPM domain #{inspect(domain)}: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Validates, lowercases, and encodes an exact or wildcard (`"*.suffix"`) FQDN
+  into a 260-byte reversed-FQDN `LPM_TRIE` key binary.
+
+      {:ok, key_bin} = Refract.Map.encode_lpm_domain_key("Evil.Example.COM")
+      {:ok, wild_bin} = Refract.Map.encode_lpm_domain_key("*.blocked.org")
+  """
+  @spec encode_lpm_domain_key(term()) :: {:ok, <<_::2080>>} | {:error, term()}
+  def encode_lpm_domain_key(domain) when is_binary(domain) do
+    with {:ok, cleaned} <- strip_optional_trailing_dot(domain),
+         {:ok, lowered} <- ascii_downcase_domain(cleaned) do
+      case lowered do
+        "*." <> suffix ->
+          with :ok <- validate_fqdn_labels(suffix, 251) do
+            rev = String.reverse(suffix) <> "."
+            len = byte_size(rev)
+            prefixlen = len * 8
+            pad = :binary.copy(<<0>>, 256 - len)
+            {:ok, <<prefixlen::little-unsigned-32, rev::binary, pad::binary>>}
+          end
+
+        exact ->
+          with :ok <- validate_fqdn_labels(exact, 253) do
+            rev = String.reverse(exact)
+            len = byte_size(rev)
+            prefixlen = (len + 1) * 8
+            pad = :binary.copy(<<0>>, 256 - len)
+            {:ok, <<prefixlen::little-unsigned-32, rev::binary, pad::binary>>}
+          end
+      end
+    end
+  end
+
+  def encode_lpm_domain_key(other), do: {:error, {:invalid_domain, other}}
+
+  @doc """
+  Decodes a 260-byte reversed-FQDN `LPM_TRIE` key back to its canonical
+  lowercase domain (`"evil.example.com"`) or wildcard (`"*.blocked.org"`).
+
+      {:ok, "*.blocked.org"} = Refract.Map.decode_lpm_domain_key(wild_key)
+  """
+  @spec decode_lpm_domain_key(term()) :: {:ok, String.t()} | {:error, :invalid_lpm_domain_key}
+  def decode_lpm_domain_key(<<prefixlen::little-unsigned-32, data::binary-size(256)>>)
+      when rem(prefixlen, 8) == 0 and prefixlen >= 16 and prefixlen <= 254 * 8 do
+    nbytes = div(prefixlen, 8)
+    slice = binary_part(data, 0, nbytes)
+    prefix = binary_part(slice, 0, nbytes - 1)
+    last = :binary.at(slice, nbytes - 1)
+
+    cond do
+      :binary.match(prefix, <<0>>) != :nomatch ->
+        {:error, :invalid_lpm_domain_key}
+
+      last == 0 ->
+        {:ok, String.reverse(prefix)}
+
+      last == ?. ->
+        {:ok, "*." <> String.reverse(prefix)}
+
+      true ->
+        {:error, :invalid_lpm_domain_key}
+    end
+  end
+
+  def decode_lpm_domain_key(_), do: {:error, :invalid_lpm_domain_key}
+
+  @doc """
+  Inserts or updates an exact or wildcard domain entry in a reversed-FQDN
+  `BPF_MAP_TYPE_LPM_TRIE` map (`type: :lpm_domain`).
+
+      :ok = Refract.Map.put_domain(obj, "blocked_domains", "evil.example.com")
+      :ok = Refract.Map.put_domain(obj, "blocked_domains", "*.blocked.org")
+  """
+  def put_domain(object, map_name, domain, val \\ <<1::little-unsigned-32>>, flags \\ :any)
+      when is_binary(map_name) do
+    with {:ok, key_bin} <- encode_lpm_domain_key(domain),
+         {:ok, val_bin} <- encode_domain_val(val) do
+      update(object, map_name, key_bin, val_bin, flags)
+    end
+  end
+
+  @doc """
+  Deletes an exact or wildcard domain entry from a reversed-FQDN
+  `BPF_MAP_TYPE_LPM_TRIE` map.
+
+      :ok = Refract.Map.delete_domain(obj, "blocked_domains", "*.blocked.org")
+  """
+  def delete_domain(object, map_name, domain) when is_binary(map_name) do
+    with {:ok, key_bin} <- encode_lpm_domain_key(domain) do
       delete(object, map_name, key_bin)
     end
   end
@@ -578,4 +785,75 @@ defmodule Refract.Map do
   defp normalize_flags(:noexist), do: 1
   defp normalize_flags(:exist), do: 2
   defp normalize_flags(flags) when is_integer(flags) and flags >= 0, do: flags
+
+  defp encode_domain_val(bin) when is_binary(bin), do: {:ok, bin}
+
+  defp encode_domain_val(v) when is_integer(v) and v >= 0 and v <= 0xFFFF_FFFF,
+    do: {:ok, <<v::little-unsigned-32>>}
+
+  defp encode_domain_val(other), do: {:error, {:invalid_domain_value, other}}
+
+  defp strip_optional_trailing_dot(str) do
+    trimmed =
+      if String.ends_with?(str, ".") do
+        binary_part(str, 0, byte_size(str) - 1)
+      else
+        str
+      end
+
+    if byte_size(trimmed) == 0 do
+      {:error, :empty_domain}
+    else
+      {:ok, trimmed}
+    end
+  end
+
+  defp ascii_downcase_domain(str) do
+    do_ascii_downcase(str, [])
+  end
+
+  defp do_ascii_downcase(<<>>, acc), do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
+
+  defp do_ascii_downcase(<<c, rest::binary>>, acc) when c in ?A..?Z do
+    do_ascii_downcase(rest, [c + 32 | acc])
+  end
+
+  defp do_ascii_downcase(<<c, rest::binary>>, acc)
+       when c in ?a..?z or c in ?0..?9 or c in [?., ?-, ?_, ?*] do
+    do_ascii_downcase(rest, [c | acc])
+  end
+
+  defp do_ascii_downcase(_other, _acc), do: {:error, :invalid_domain_character}
+
+  defp validate_fqdn_labels(domain, max_len) do
+    len = byte_size(domain)
+
+    cond do
+      len == 0 ->
+        {:error, :empty_domain}
+
+      len > max_len ->
+        {:error, {:domain_too_long, len, max_len}}
+
+      String.contains?(domain, "*") ->
+        {:error, :invalid_wildcard_position}
+
+      true ->
+        labels = String.split(domain, ".")
+
+        if Enum.all?(labels, &valid_dns_label?/1) do
+          :ok
+        else
+          {:error, {:invalid_domain_label, domain}}
+        end
+    end
+  end
+
+  defp valid_dns_label?(label) do
+    len = byte_size(label)
+
+    len >= 1 and len <= 63 and
+      not String.starts_with?(label, "-") and
+      not String.ends_with?(label, "-")
+  end
 end
