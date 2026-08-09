@@ -3,89 +3,145 @@
 [![Hex.pm](https://img.shields.io/hexpm/v/refract.svg?style=flat&color=blue&label=refract)](https://hex.pm/packages/refract)
 [![Hex.pm](https://img.shields.io/hexpm/v/refract_c.svg?style=flat&color=blue&label=refract_c)](https://hex.pm/packages/refract_c)
 
-**Refract** is a live-compiled, hot-swappable eBPF compiler, fused `Plug` pipeline DSL, and OTP-managed runtime for Elixir/BEAM.
+Live-compiled, hot-swappable eBPF compiler, fused `Plug` pipeline DSL, and OTP-managed runtime for Elixir/BEAM.
 
-## Packages
+## What You Can Write
 
-### [`:refract`](refract/README.md)
-
-Pure core Elixir runtime and compiler with zero `clang` or LLVM dependencies:
-
-- **Unified Multi-Hook DSL & Fused `Refract.Plug` Compiler**: Write `use Refract` modules with `xdp`, `tcx`, `cgroup` (`cgroup_skb/ingress`, `cgroup_skb/egress`), and `trace` hooks (plus `scope ports:` blocks and tracepoint `pids:` filtering) sharing maps in one ELF64 + BTF binary, AOT-embedded into `.beam` on both macOS and Linux.
-- **Policy-vs-Target Separation & OTP Supervision**: Policy modules are pure compiled blueprints with generated `child_spec/1` and `start_link/1`. Attach to NICs, Linux cgroup v2 apps (`{:cgroup, path}`, `{:systemd, unit}`, `{:pid, os_pid}`), lists of targets (`Refract.attach/1,2,3`), or standard OTP `Supervisor` trees; `Refract.detach/1` or process exit automatically detaches every unpinned kernel link.
-- **Zero-Polling Runtime & Atomic Hot-Swap**: C11 `libbpf` NIF supporting `BPF_LINK_UPDATE` atomic program replacement, `/sys/fs/bpf` pinning with zero-drop crash takeover, bounded/packed `enif_select` ring buffers, and `LPM_TRIE` / `LRU_HASH` / `PERCPU` maps.
-- **Packed Schemas & Live Map Migration**: Zero-padding binary codecs with automatic network byte-order handling (`Refract.Schema`) and transactional hot-swap map migration (`Refract.Migration`).
-- **Dual-Mode Testing & Live Zero-Downtime Debug**: Step-by-step IR simulation on macOS and Linux (`Refract.Sim`), real Linux `BPF_PROG_TEST_RUN` parity checks (`Refract.Test`), source-mapped verifier diagnostics (`Refract.Diagnostics`), and live `Refract.debug/2` / `Refract.undebug/1` tracing.
-- **Kernel Introspection**: `Refract.Probe` capability/privilege checks, `Refract.Telemetry` runtime stats toggle and `prog_dump`, plus `Refract.Disasm`.
-
-### [`:refract_c`](refract_c/README.md)
-
-Optional C CO-RE compiler companion (auto-discovered by `:refract` when added to your dependencies):
-
-- **In-Memory C CO-RE Compilation**: Compiles C eBPF sources via Linux `memfd_create` and `clang -O2 -g -target bpf` with zero temporary files.
-- **Cached `vmlinux.h` Management**: Generates and caches kernel BTF headers once per kernel release via `bpftool`.
-- **Seamless `:refract` Integration**: Automatically enables `{:c, source}` compilation in `Refract.attach/3`, `Refract.Server`, and `Refract.hot_swap/3`.
-
-## Quick Example
+### 1. Pure-Elixir Policy (Zero `clang`, AOT-Embedded on macOS and Linux)
 
 ```elixir
 defmodule MyEdge.Gateway do
   use Refract
 
-  counter   :blocked_dns
+  counter   :blocked
   blocklist :bad_cidrs, type: :lpm_ipv4, max_entries: 1024
+  blocklist :bad_domains, type: :lpm_domain, max_entries: 10_000
   stream    :alerts, ringbuf_kb: 256
 
   xdp :ingress do
     plug Refract.Plugs.DropInvalid
-    drop ipv4(src_in: :bad_cidrs), count: :blocked_dns
-    drop udp(dport: 53), count: :blocked_dns, emit: :alerts
+    drop ipv4(src_in: :bad_cidrs), count: :blocked
+    drop udp(dport: 53), count: :blocked, emit: :alerts
     pass tcp(dport: 443)
     default :pass
   end
 
   tcx :egress, direction: :egress do
-    drop tcp(dport: 25)
+    plug Refract.Plugs.TLSSNI, domains: :bad_domains, count: :blocked, emit: :alerts
     default :pass
   end
 
   cgroup :app_egress, direction: :egress do
     scope ports: [80, 443] do
-      drop ipv4(dst_in: :bad_cidrs), count: :blocked_dns
+      drop ipv4(dst_in: :bad_cidrs), count: :blocked
     end
 
     default :pass
   end
 end
 
-# Runs natively on macOS (:sim) or Linux (:both with BPF_PROG_TEST_RUN)
-{:ok, res} = Refract.Test.run(MyEdge.Gateway, :ingress, Refract.Packet.udp(dport: 53))
+# Simulate on macOS or verify :both parity against Linux BPF_PROG_TEST_RUN
+res = Refract.Test.run!(MyEdge.Gateway, :ingress, Refract.Packet.udp(dport: 53))
+res.action
+#=> :drop
 
-# On Linux, attach to NICs, cgroups/systemd services, or OTP supervisors, then auto-detach
-{:ok, sup} = Refract.attach([{MyEdge.Gateway, targets: [app_egress: {:systemd, "app.service"}]}])
+# Attach to NICs, systemd services, cgroups, or OTP supervisors; auto-detaches on exit
+{:ok, sup} =
+  Refract.attach([
+    {MyEdge.Gateway, targets: [ingress: {:xdp, "eth0"}, egress: {:tcx, "eth0", :egress}]},
+    {MyEdge.Gateway, targets: [app_egress: {:systemd, "app.service"}]}
+  ])
+
 :ok = Refract.detach(sup)
 ```
 
+### 2. Hybrid Elixir + Inline C CO-RE (`use RefractC`, `~BPFC`, Typed `global/3`, `TLSSNI`)
+
+```elixir
+defmodule MyEdge.HybridPolicy do
+  use RefractC,
+    include_dirs: ["c_src"],
+    includes: ["my_defs.h"],
+    defines: [MAX_PORTS: 4],
+    link_objects: ["priv/helper.bpf.o"]
+
+  global :target_comm, {:string, 16}, default: "curl"
+  global :target_port, :u32, default: 443
+  global :watch_ports, {:array, :u16, 4}, default: [80, 443, 8080, 8443]
+  global :magic_hdr, {:bytes, 4}, default: <<0xDE, 0xAD, 0xBE, 0xEF>>
+  global :debug_mode, :bool, default: false, readonly: false
+
+  blocklist :bad_domains, type: :lpm_domain, max_entries: 10_000
+  counter   :dropped
+
+  c_preamble ~BPFC"""
+  static __always_inline int is_watched(__u16 port) {
+      #pragma unroll
+      for (int i = 0; i < MAX_PORTS; i++) {
+          if (watch_ports[i] == port) return 1;
+      }
+      return 0;
+  }
+  """
+
+  xdp :ingress do
+    plug Refract.Plugs.DropInvalid
+
+    plug ~BPFC"""
+    if (pkt.l4_ok && (pkt.dport == target_port || is_watched(pkt.dport))) {
+        return REFRACT_DROP;
+    }
+    """
+
+    default :pass
+  end
+
+  tcx :egress, direction: :egress do
+    plug RefractC.Plugs.TLSSNI,
+      domains: :bad_domains,
+      max_extensions: 64,
+      ipv6: true,
+      vlan: true,
+      ech_action: :drop,
+      split_action: {:tproxy, 15001},
+      count: :dropped
+
+    default :pass
+  end
+end
+
+{:ok, srv} =
+  Refract.attach(
+    MyEdge.HybridPolicy,
+    [ingress: {:xdp, "eth0"}, egress: {:tcx, "eth0", :egress}],
+    globals: %{target_port: 8443, target_comm: "nginx", debug_mode: true}
+  )
+
+{:ok, true} = Refract.get_global(srv, :debug_mode)
+:ok = Refract.put_global(srv, :debug_mode, false)
+IO.puts(MyEdge.HybridPolicy.__refract__(:c_source))
+```
+
+## Packages
+
+### [`:refract`](refract/README.md)
+
+Pure-Elixir eBPF compiler (`Refract.Compiler.Pure`), fused `Refract.Plug` DSL (`use Refract`), pure-Elixir `Refract.Plugs.TLSSNI`, `Refract.Globals`, `Refract.Schema`, `Refract.Sim`/`Refract.Test`, and C11 `libbpf 1.5` runtime (`XDP`, `TCX`, `cgroup_skb`, `tracepoint`, `kprobe`, `uprobe`, `fentry`/`fexit`, `lsm`, `iter`, `PROG_ARRAY`, atomic hot-swap, `enif_select` ring buffers, OTP `Supervisor`). Zero `clang` or LLVM dependencies.
+
+### [`:refract_c`](refract_c/README.md)
+
+Optional C CO-RE compiler companion (`use RefractC`, `~BPFC"""..."""` with `#line` Elixir mapping, typed `global/3`, `c_preamble`, `include_dirs`/`includes`/`defines`, `link_objects:` for BPF-target `.bpf.o` objects via `bpftool gen object`, cached `vmlinux.h`, and `RefractC.Plugs.TLSSNI` with `bpf_iter_num` 64 extensions, IPv6/VLAN, and optional `tproxy_port`). Auto-discovered by `:refract` when added to `deps`.
+
 ## Building and Testing
 
-Each package builds and tests independently on both macOS (pure-Elixir compiler, simulator, and unit tests; Linux NIF build is skipped automatically) and Linux (full `libbpf` C11 NIF build and kernel tests):
-
 ```sh
-# Core pure package (zero clang dependency)
+# Core pure package (macOS or Linux)
 cd refract
 mix compile --warnings-as-errors
 mix test
 
-# Optional C CO-RE companion package
+# Optional C CO-RE companion package (macOS or Linux)
 cd ../refract_c
 mix compile --warnings-as-errors
 mix test
-```
-
-To run the full Linux live verification suite exercising both `:refract` and `:refract_c` inside an isolated network namespace:
-
-```sh
-cd refract_c
-sudo nsenter --net=/var/run/netns/refract_test \
-  mix run examples/live_verify.exs --ifname veth0 --peer-ip 192.0.2.2
 ```

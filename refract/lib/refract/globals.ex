@@ -203,6 +203,20 @@ defmodule Refract.Globals do
     Schema.encode(:ipv6, ipv6_tuple)
   end
 
+  def encode_value({:bytes, 16}, _size, ip6_str)
+      when is_binary(ip6_str) and byte_size(ip6_str) != 16 do
+    Schema.encode(:ipv6, ip6_str)
+  end
+
+  def encode_value({:bytes, 6}, _size, {_, _, _, _, _, _} = mac_tuple) do
+    Schema.encode(:mac, mac_tuple)
+  end
+
+  def encode_value({:bytes, 6}, _size, mac_str)
+      when is_binary(mac_str) and byte_size(mac_str) == 17 do
+    Schema.encode(:mac, mac_str)
+  end
+
   def encode_value(type, size, value) do
     with {:ok, bin} <- Schema.encode(type, value) do
       if size == 0 or byte_size(bin) == size do

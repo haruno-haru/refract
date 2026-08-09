@@ -16,6 +16,7 @@ defmodule Refract.Test do
 
   alias Refract.Compiler.Pure
   alias Refract.Diagnostics
+  alias Refract.Globals
   alias Refract.IR
   alias Refract.IR.MapDef
   alias Refract.IR.Program
@@ -186,7 +187,8 @@ defmodule Refract.Test do
             packet_bin
           end
 
-        with :ok <- load_with_diagnostics(obj, source_map, prog.c_name),
+        with :ok <- apply_optional_globals(obj, Keyword.get(opts, :globals)),
+             :ok <- load_with_diagnostics(obj, source_map, prog.c_name),
              :ok <- populate_kernel_maps(obj, ir, Keyword.get(opts, :maps, %{})),
              {:ok, tr} <- TestRun.run(obj, prog.c_name, kernel_packet, extract_test_run_opts(opts)),
              {:ok, updated_maps, rb_drops} <- read_kernel_maps(obj, ir) do
@@ -253,6 +255,9 @@ defmodule Refract.Test do
       nil -> {:error, {:unknown_hook, hook_name, Enum.map(progs, & &1.name)}}
     end
   end
+
+  defp apply_optional_globals(_obj, nil), do: :ok
+  defp apply_optional_globals(obj, globals), do: Globals.apply_globals(obj, globals)
 
   defp load_with_diagnostics(obj, source_map, prog_name) do
     case Native.object_load(obj) do

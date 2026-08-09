@@ -14,8 +14,12 @@ defmodule Refract.Packet do
   @default_dst_mac <<0x02, 0x00, 0x00, 0x00, 0x00, 0x02>>
   @default_src_ip <<192, 0, 2, 1>>
   @default_dst_ip <<198, 51, 100, 1>>
+  @default_src_ip6 <<0x20, 0x01, 0x0D, 0xB8, 0::80, 0x00, 0x01>>
+  @default_dst_ip6 <<0x20, 0x01, 0x0D, 0xB8, 0::80, 0x00, 0x02>>
 
   @ethertype_ipv4 0x0800
+  @ethertype_ipv6 0x86DD
+  @ethertype_8021q 0x8100
   @proto_tcp 6
   @proto_udp 17
 
@@ -84,6 +88,84 @@ defmodule Refract.Packet do
 
     <<dst_mac::binary-size(6), src_mac::binary-size(6), ethertype::big-16, ip_hdr::binary,
       payload::binary>>
+    |> maybe_wrap_vlan(Keyword.get(opts, :vlan))
+  end
+
+  @doc """
+  Builds an Ethernet + IPv6 packet binary.
+
+  Options:
+    * `:src` - source IPv6 address (string, 8-tuple, or 16-byte binary)
+    * `:dst` - destination IPv6 address (string, 8-tuple, or 16-byte binary)
+    * `:proto` - IPv6 Next Header byte (default `6` for TCP)
+    * `:hop_limit` - IPv6 Hop Limit byte (default `64`)
+    * `:vlan` - optional 802.1Q VLAN ID (`0..4095`)
+    * `:payload` - L4 payload binary (default `<<>>`)
+  """
+  def ipv6(opts \\ []) when is_list(opts) do
+    dst_mac = Keyword.get(opts, :dst_mac, @default_dst_mac)
+    src_mac = Keyword.get(opts, :src_mac, @default_src_mac)
+    ethertype = Keyword.get(opts, :ethertype, @ethertype_ipv6)
+    proto = Keyword.get(opts, :proto, @proto_tcp)
+    hop_limit = Keyword.get(opts, :hop_limit, 64)
+    payload = Keyword.get(opts, :payload, <<>>)
+
+    src_ip6 = parse_ipv6!(Keyword.get(opts, :src, @default_src_ip6))
+    dst_ip6 = parse_ipv6!(Keyword.get(opts, :dst, @default_dst_ip6))
+
+    if byte_size(dst_mac) != 6 or byte_size(src_mac) != 6 do
+      raise ArgumentError, "MAC addresses must be 6 bytes"
+    end
+
+    ip6_hdr =
+      <<6::4, 0::8, 0::20, byte_size(payload)::big-16, proto::8, hop_limit::8,
+        src_ip6::binary-size(16), dst_ip6::binary-size(16)>>
+
+    <<dst_mac::binary-size(6), src_mac::binary-size(6), ethertype::big-16, ip6_hdr::binary,
+      payload::binary>>
+    |> maybe_wrap_vlan(Keyword.get(opts, :vlan))
+  end
+
+  @doc """
+  Builds an Ethernet + IPv6 + TCP packet binary.
+  """
+  def tcp6(opts \\ []) when is_list(opts) do
+    sport = validate_port!(Keyword.get(opts, :sport, 54_321))
+    dport = validate_port!(Keyword.get(opts, :dport, 443))
+    seq = Keyword.get(opts, :seq, 1)
+    ack = Keyword.get(opts, :ack, 0)
+    flags = Keyword.get(opts, :flags, 0x02)
+    window = Keyword.get(opts, :window, 65_535)
+    payload = Keyword.get(opts, :payload, <<>>)
+
+    tcp_bin =
+      <<sport::big-16, dport::big-16, seq::big-32, ack::big-32, 5::4, 0::4, flags::8,
+        window::big-16, 0::big-16, 0::big-16, payload::binary>>
+
+    opts
+    |> Keyword.put(:proto, @proto_tcp)
+    |> Keyword.put(:payload, tcp_bin)
+    |> ipv6()
+  end
+
+  @doc """
+  Wraps an Ethernet frame with an 802.1Q VLAN tag (`tpid` defaults to `0x8100`).
+  """
+  def wrap_vlan(<<dst_mac::binary-size(6), src_mac::binary-size(6), rest::binary>>, vlan_id, tpid \\ @ethertype_8021q)
+      when is_integer(vlan_id) and vlan_id in 0..4095 do
+    <<dst_mac::binary-size(6), src_mac::binary-size(6), tpid::big-16, vlan_id::big-16, rest::binary>>
+  end
+
+  defp maybe_wrap_vlan(frame, nil), do: frame
+  defp maybe_wrap_vlan(frame, vlan_id) when is_integer(vlan_id), do: wrap_vlan(frame, vlan_id)
+
+  defp parse_ipv6!(<<_::128>> = bin), do: bin
+
+  defp parse_ipv6!(input) do
+    case Refract.Schema.encode(:ipv6, input) do
+      {:ok, bin} -> bin
+      {:error, reason} -> raise ArgumentError, "invalid IPv6 address: #{inspect(reason)}"
+    end
   end
 
   @doc """
@@ -259,6 +341,19 @@ defmodule Refract.Packet do
     |> Keyword.put_new(:dport, 443)
     |> Keyword.put(:payload, payload)
     |> tcp()
+  end
+
+  @doc """
+  Builds an Ethernet + IPv6 + TCP packet carrying a TLS ClientHello payload.
+  """
+  def tls_client_hello6(opts \\ []) when is_list(opts) do
+    payload = tls_client_hello_payload(opts)
+
+    opts
+    |> Keyword.put_new(:flags, 0x18)
+    |> Keyword.put_new(:dport, 443)
+    |> Keyword.put(:payload, payload)
+    |> tcp6()
   end
 
   @doc """

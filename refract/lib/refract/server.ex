@@ -2505,14 +2505,24 @@ defmodule Refract.Server do
     if has_tp? and not already_filtered? do
       filtered_ir = IR.with_pid_filter(ir, pids: pids)
 
-      with {:ok, res} <- Compiler.Pure.compile_ir(filtered_ir, compile_opts) do
+      compiler =
+        if is_atom(cand.module) and not is_nil(cand.module) and
+             function_exported?(cand.module, :__refract__, 1) do
+          cand.module.__refract__(:compiler)
+        else
+          Compiler.Pure
+        end
+
+      merged_compile_opts = Keyword.merge(ir.compiler_opts || [], compile_opts)
+
+      with {:ok, res} <- compiler.compile_ir(filtered_ir, merged_compile_opts) do
         {:ok,
          %{
            cand
            | elf: res.elf,
              ir: res.ir,
-             source_map: res.source_map,
-             compile_us: cand.compile_us + res.elapsed_us
+             source_map: Map.get(res, :source_map, %{}),
+             compile_us: cand.compile_us + Map.get(res, :elapsed_us, 0)
          }}
       end
     else

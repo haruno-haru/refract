@@ -33,10 +33,39 @@ defmodule Refract.Plug do
   end
 
   @doc """
-  Expands a `{plug_module, raw_opts}` pair into `{maps, ops}`, annotating every
-  emitted `%Refract.IR.Op{}` with its originating `plug`, `file`, and `line`.
+  Expands a `{plug_module, raw_opts}` pair (or plug-expandable struct such as
+  `~BPFC"""..."""`) into `{maps, ops}`, annotating every emitted
+  `%Refract.IR.Op{}` with its originating `plug`, `file`, and `line`.
   """
   def expand(plug_mod, raw_opts \\ [], meta \\ [])
+
+  def expand(%struct_mod{} = plug_struct, raw_opts, meta)
+      when is_list(raw_opts) and is_list(meta) do
+    Code.ensure_loaded!(struct_mod)
+
+    if function_exported?(struct_mod, :expand_plug, 3) do
+      {plug_maps, ops} = struct_mod.expand_plug(plug_struct, raw_opts, meta)
+      file = Keyword.get(meta, :file)
+      line = Keyword.get(meta, :line)
+
+      annotated =
+        Enum.map(ops, fn %IR.Op{} = op ->
+          %{
+            op
+            | plug: op.plug || struct_mod,
+              file: op.file || file,
+              line: op.line || line
+          }
+        end)
+
+      {plug_maps, annotated}
+    else
+      raise ArgumentError,
+            "unsupported Refract plug struct #{inspect(struct_mod)} (expected a Refract.Plug module or expandable struct)"
+    end
+  end
+
+  def expand(plug_mod, raw_opts, meta)
       when is_atom(plug_mod) and is_list(raw_opts) and is_list(meta) do
     Code.ensure_loaded!(plug_mod)
     initialized = plug_mod.init(raw_opts)

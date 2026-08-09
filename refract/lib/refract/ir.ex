@@ -36,6 +36,7 @@ defmodule Refract.IR do
   @map_type_ids %{
     hash: 1,
     array: 2,
+    prog_array: 3,
     percpu_hash: 5,
     percpu_array: 6,
     lru_hash: 9,
@@ -53,7 +54,14 @@ defmodule Refract.IR do
     """
 
     @type kind ::
-            :percpu_array | :array | :hash | :percpu_hash | :lru_hash | :lpm_trie | :ringbuf
+            :percpu_array
+            | :array
+            | :prog_array
+            | :hash
+            | :percpu_hash
+            | :lru_hash
+            | :lpm_trie
+            | :ringbuf
 
     @type btf_type ::
             :none
@@ -104,6 +112,8 @@ defmodule Refract.IR do
             | :match_l4_port
             | :blocklist_lookup
             | :tls_sni
+            | :tls_sni_c
+            | :inline_c
             | :count_packets
             | :count_tracepoint
             | :emit_ringbuf
@@ -177,7 +187,7 @@ defmodule Refract.IR do
             maps: [MapDef.t()],
             programs: [Program.t()],
             globals: [map()],
-            c_preamble: [String.t()],
+            c_preamble: [String.t() | map()],
             compiler_opts: keyword(),
             meta: map()
           }
@@ -640,6 +650,20 @@ defmodule Refract.IR do
         :tls_sni ->
           %{acc | eth: acc.eth or need_eth, ipv4: true, tcp: true, needs_header_cache: true}
 
+        :tls_sni_c ->
+          %{acc | eth: acc.eth or need_eth, ipv4: true, tcp: true, needs_header_cache: true}
+
+        :inline_c ->
+          %{
+            acc
+            | eth: acc.eth or need_eth,
+              ipv4: true,
+              udp: true,
+              tcp: true,
+              needs_pkt_len: true,
+              needs_header_cache: true
+          }
+
         :match_l4_port ->
           proto = Map.get(args, :proto)
 
@@ -766,6 +790,7 @@ defmodule Refract.IR do
     errors =
       []
       |> validate_maps(ir.maps)
+      |> validate_globals(ir.globals)
       |> validate_programs(ir, max_stack, max_insns, max_branches, debug_trace)
       |> validate_debug_sample(ir.meta)
 
@@ -851,6 +876,18 @@ defmodule Refract.IR do
 
   def format_error({:invalid_tls_sni_option, prog, key, val}) do
     "program #{inspect(prog)} has invalid :tls_sni option #{inspect(key)}=#{inspect(val)}"
+  end
+
+  def format_error({:duplicate_global_name, name}) do
+    "duplicate global variable declaration #{inspect(name)}"
+  end
+
+  def format_error({:invalid_global, name, reason}) do
+    "invalid global variable #{inspect(name)}: #{inspect(reason)}"
+  end
+
+  def format_error({:invalid_inline_c, prog, reason}) do
+    "program #{inspect(prog)} has invalid inline C block: #{inspect(reason)}"
   end
 
   def format_error(other), do: inspect(other)
@@ -1127,6 +1164,13 @@ defmodule Refract.IR do
           [{:invalid_value_size, m.name, m.value_size} | errs]
         end
 
+      :prog_array ->
+        if m.key_size == 4 and m.value_size == 4 do
+          errs
+        else
+          [{:incompatible_map_sizes, m.name, m.id, {m.key_size, m.value_size}, {4, 4}} | errs]
+        end
+
       k when k in [:percpu_array, :array] ->
         errs =
           if m.key_size == 4 do
@@ -1159,6 +1203,48 @@ defmodule Refract.IR do
         errs
     end
   end
+
+  defp validate_globals(errors, globals) when is_list(globals) do
+    {errors, _seen} =
+      Enum.reduce(globals, {errors, MapSet.new()}, fn
+        %{name: name, type: type} = g, {errs, seen} ->
+          errs =
+            if is_binary(name) and Regex.match?(~r/^[A-Za-z_][A-Za-z0-9_]*$/, name) do
+              errs
+            else
+              [{:invalid_global, name, :invalid_identifier} | errs]
+            end
+
+          errs =
+            if MapSet.member?(seen, name) do
+              [{:duplicate_global_name, name} | errs]
+            else
+              errs
+            end
+
+          errs =
+            case Refract.Schema.compile(type) do
+              {:ok, _} -> errs
+              {:error, reason} -> [{:invalid_global, name, reason} | errs]
+            end
+
+          errs =
+            if is_boolean(Map.get(g, :readonly, true)) do
+              errs
+            else
+              [{:invalid_global, name, {:invalid_readonly, Map.get(g, :readonly)}} | errs]
+            end
+
+          {errs, MapSet.put(seen, name)}
+
+        bad, {errs, seen} ->
+          {[{:invalid_global, bad, :malformed_global_spec} | errs], seen}
+      end)
+
+    errors
+  end
+
+  defp validate_globals(errors, _), do: errors
 
   defp validate_programs(errors, %Module{programs: []}, _ms, _mi, _mb, _dt) do
     [{:no_programs_defined} | errors]
@@ -1253,7 +1339,15 @@ defmodule Refract.IR do
   end
 
   defp validate_op(errs, %Program{hook: {:tracepoint, _}, name: pname}, %Op{op: op}, _bi, _bn)
-       when op in [:drop_invalid, :match_l4_port, :blocklist_lookup, :tls_sni, :count_packets, :scope] do
+       when op in [
+              :drop_invalid,
+              :match_l4_port,
+              :blocklist_lookup,
+              :tls_sni,
+              :tls_sni_c,
+              :count_packets,
+              :scope
+            ] do
     [{:packet_op_in_tracepoint, pname, op} | errs]
   end
 
@@ -1367,6 +1461,90 @@ defmodule Refract.IR do
     errs
     |> validate_optional_counter(prog.name, Map.get(args, :count), 0, bi, bn)
     |> validate_optional_stream(prog.name, Map.get(args, :emit), bi, bn)
+  end
+
+  defp validate_op(errs, prog, %Op{op: :tls_sni_c, args: args}, bi, bn) do
+    errs =
+      case prog.hook do
+        {:tcx, _} ->
+          errs
+
+        {:cgroup_skb, _} ->
+          errs
+
+        other ->
+          [{:unsupported_hook_for_op, prog.name, :tls_sni_c, other, [:tcx, :cgroup_skb]} | errs]
+      end
+
+    map_ref = Map.get(args, :map)
+    mode = Map.get(args, :mode, :blocklist)
+    ech_action = Map.get(args, :ech_action, :pass)
+    split_action = Map.get(args, :split_action, :pass)
+    tproxy_port = Map.get(args, :tproxy_port)
+    max_extensions = Map.get(args, :max_extensions, 64)
+    ipv6 = Map.get(args, :ipv6, true)
+    vlan = Map.get(args, :vlan, true)
+    flow_entries = Map.get(args, :flow_entries, 65_536)
+
+    errs = validate_domain_lpm_map(errs, prog.name, map_ref, bi, bn)
+
+    errs =
+      if mode in [:blocklist, :allowlist],
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :mode, mode} | errs]
+
+    errs =
+      if ech_action in [:pass, :drop],
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :ech_action, ech_action} | errs]
+
+    valid_split? =
+      case split_action do
+        a when a in [:pass, :drop, :alert, :tproxy] -> true
+        {:tproxy, p} when is_integer(p) and p in 1..65_535 -> true
+        _ -> false
+      end
+
+    errs =
+      if valid_split?,
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :split_action, split_action} | errs]
+
+    errs =
+      if is_nil(tproxy_port) or (is_integer(tproxy_port) and tproxy_port in 1..65_535),
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :tproxy_port, tproxy_port} | errs]
+
+    errs =
+      if is_integer(max_extensions) and max_extensions in 1..64,
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :max_extensions, max_extensions} | errs]
+
+    errs =
+      if is_boolean(ipv6),
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :ipv6, ipv6} | errs]
+
+    errs =
+      if is_boolean(vlan),
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :vlan, vlan} | errs]
+
+    errs =
+      if is_integer(flow_entries) and flow_entries >= 1,
+        do: errs,
+        else: [{:invalid_tls_sni_option, prog.name, :flow_entries, flow_entries} | errs]
+
+    errs
+    |> validate_optional_counter(prog.name, Map.get(args, :count), 0, bi, bn)
+    |> validate_optional_stream(prog.name, Map.get(args, :emit), bi, bn)
+  end
+
+  defp validate_op(errs, prog, %Op{op: :inline_c, args: args}, _bi, _bn) do
+    case Map.get(args, :code) do
+      code when is_binary(code) -> errs
+      other -> [{:invalid_inline_c, prog.name, {:expected_binary_code, other}} | errs]
+    end
   end
 
   defp validate_op(errs, prog, %Op{op: :count_packets, args: args}, bi, bn) do
@@ -1639,6 +1817,12 @@ defmodule Refract.IR do
         :tls_sni ->
           max_ext = Map.get(args, :max_extensions, 16)
           {120 + max_ext * 12, 24 + max_ext * 3}
+
+        :tls_sni_c ->
+          {64, 8}
+
+        :inline_c ->
+          {16, 2}
 
         :count_packets ->
           if Map.get(args, :bytes, false), do: {24, 2}, else: {12, 1}

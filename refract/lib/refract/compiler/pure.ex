@@ -200,30 +200,53 @@ defmodule Refract.Compiler.Pure do
   @impl Refract.Compiler
   def compile_ir(%IR.Module{} = ir_module, opts \\ []) when is_list(opts) do
     t0 = System.monotonic_time(:microsecond)
-    debug_trace = Keyword.get(opts, :debug_trace, Map.get(ir_module.meta, :debug_trace, false))
 
-    prepared_ir =
-      if debug_trace do
-        IR.with_debug_trace(ir_module, opts)
-      else
-        IR.normalize(ir_module)
+    with :ok <- ensure_pure_compatible(ir_module) do
+      debug_trace = Keyword.get(opts, :debug_trace, Map.get(ir_module.meta, :debug_trace, false))
+
+      prepared_ir =
+        if debug_trace do
+          IR.with_debug_trace(ir_module, opts)
+        else
+          IR.normalize(ir_module)
+        end
+
+      with {:ok, valid_ir} <- IR.validate(prepared_ir, Keyword.put(opts, :debug_trace, debug_trace)) do
+        map_specs = Enum.map(valid_ir.maps, &ir_map_to_spec/1)
+        maps_by_id = Map.new(valid_ir.maps, &{&1.id, &1})
+        maps_by_name = Map.new(valid_ir.maps, &{&1.name, &1})
+        debug_sample = Map.get(valid_ir.meta, :debug_sample, 1)
+
+        lower_ctx = %{
+          ir: valid_ir,
+          maps_by_id: maps_by_id,
+          maps_by_name: maps_by_name,
+          debug_trace: debug_trace,
+          debug_sample: debug_sample
+        }
+
+        compile_programs(valid_ir, map_specs, lower_ctx, t0)
       end
+    end
+  end
 
-    with {:ok, valid_ir} <- IR.validate(prepared_ir, Keyword.put(opts, :debug_trace, debug_trace)) do
-      map_specs = Enum.map(valid_ir.maps, &ir_map_to_spec/1)
-      maps_by_id = Map.new(valid_ir.maps, &{&1.id, &1})
-      maps_by_name = Map.new(valid_ir.maps, &{&1.name, &1})
-      debug_sample = Map.get(valid_ir.meta, :debug_sample, 1)
+  defp ensure_pure_compatible(%IR.Module{} = ir) do
+    all_ops = Enum.flat_map(ir.programs, &IR.flatten_ops(&1.ops))
+    has_tls_sni_c? = Enum.any?(all_ops, &(&1.op == :tls_sni_c))
+    has_inline_c? = Enum.any?(all_ops, &(&1.op == :inline_c))
+    has_preamble? = ir.c_preamble != []
+    has_globals? = ir.globals != []
 
-      lower_ctx = %{
-        ir: valid_ir,
-        maps_by_id: maps_by_id,
-        maps_by_name: maps_by_name,
-        debug_trace: debug_trace,
-        debug_sample: debug_sample
-      }
+    cond do
+      has_tls_sni_c? ->
+        {:error, "RefractC.Plugs.TLSSNI requires :refract_c; switch 'use Refract' to 'use RefractC'"}
 
-      compile_programs(valid_ir, map_specs, lower_ctx, t0)
+      has_inline_c? or has_preamble? or has_globals? ->
+        {:error,
+         "~BPFC / c_preamble / global / RefractC.Plugs.TLSSNI requires :refract_c; switch 'use Refract' to 'use RefractC'"}
+
+      true ->
+        :ok
     end
   end
 

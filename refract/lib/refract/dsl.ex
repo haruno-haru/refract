@@ -53,6 +53,9 @@ defmodule Refract.DSL do
           stream: 1,
           stream: 2,
           bpf_map: 2,
+          global: 2,
+          global: 3,
+          c_preamble: 1,
           xdp: 2,
           xdp: 3,
           tcx: 2,
@@ -140,6 +143,58 @@ defmodule Refract.DSL do
                          Refract.IR.MapDef,
                          Keyword.merge([id: unquote(id), name: Atom.to_string(unquote(id))], unquote(opts))
                        )
+    end
+  end
+
+  @doc """
+  Declares a typed eBPF global variable in `.rodata` (`readonly: true`, default)
+  or `.data`/`.bss` (`readonly: false`) for `use RefractC` modules.
+
+      global :target_comm, {:string, 16}, default: "curl"
+      global :target_port, :u32, default: 443
+      global :watch_ports, {:array, :u16, 4}, default: [80, 443, 8080, 8443]
+      global :magic_hdr, {:bytes, 4}, default: <<0xDE, 0xAD, 0xBE, 0xEF>>
+      global :debug_mode, :bool, default: false, readonly: false
+
+  Supported types: `:bool`, `:u8`, `:u16`, `:u32`, `:u64`, `:i8`, `:i16`,
+  `:i32`, `:i64`, `:be16`, `:be32`, `:be64`, `:ipv4`, `:ipv6`, `:mac`,
+  `{:string, n}`, `{:bytes, n}`, and `{:array, elem_type, n}`.
+  """
+  defmacro global(name, type, opts \\ []) do
+    file = __CALLER__.file
+    line = __CALLER__.line
+
+    quote do
+      @__refract_globals__ Refract.DSL.__build_global__(
+                            unquote(name),
+                            unquote(type),
+                            unquote(opts),
+                            unquote(file),
+                            unquote(line)
+                          )
+    end
+  end
+
+  @doc """
+  Declares module-level C code (structs, `static __always_inline` helpers, or
+  `extern` declarations) emitted before hook functions in `use RefractC` modules.
+
+      c_preamble ~BPFC\"\"\"
+      static __always_inline int is_watched(__u16 port) {
+          return port == target_port;
+      }
+      \"\"\"
+  """
+  defmacro c_preamble(code_or_inline) do
+    file = __CALLER__.file
+    line = __CALLER__.line
+
+    quote do
+      @__refract_c_preamble__ Refract.DSL.__build_c_preamble__(
+                               unquote(code_or_inline),
+                               unquote(file),
+                               unquote(line)
+                             )
     end
   end
 
@@ -389,6 +444,157 @@ defmodule Refract.DSL do
 
   # ==================== Compile-Time Support ====================
 
+  @allowed_scalar_globals [
+    :bool,
+    :u8,
+    :u16,
+    :u32,
+    :u64,
+    :i8,
+    :i16,
+    :i32,
+    :i64,
+    :be16,
+    :be32,
+    :be64,
+    :ipv4,
+    :ipv6,
+    :mac
+  ]
+
+  @doc false
+  def __build_global__(name, type, opts, file, line) do
+    unless is_list(opts) and Keyword.keyword?(opts) do
+      raise CompileError,
+        file: file,
+        line: line,
+        description: "global/3 expects keyword options, got: #{inspect(opts)}"
+    end
+
+    {id, name_str} =
+      cond do
+        is_atom(name) and not is_nil(name) and not is_boolean(name) ->
+          {name, Atom.to_string(name)}
+
+        is_binary(name) and byte_size(name) > 0 ->
+          {String.to_atom(name), name}
+
+        true ->
+          raise CompileError,
+            file: file,
+            line: line,
+            description: "global/3 expects an atom or string identifier, got: #{inspect(name)}"
+      end
+
+    unless Regex.match?(~r/^[A-Za-z_][A-Za-z0-9_]*$/, name_str) do
+      raise CompileError,
+        file: file,
+        line: line,
+        description: "global #{inspect(name)} must be a valid C identifier"
+    end
+
+    unless valid_global_type?(type) do
+      raise CompileError,
+        file: file,
+        line: line,
+        description:
+          "unsupported global type #{inspect(type)} for #{inspect(name)} " <>
+            "(expected :bool, integers, :be16/:be32/:be64, :ipv4/:ipv6/:mac, {:string, n}, {:bytes, n}, or {:array, elem, n})"
+    end
+
+    schema =
+      case Refract.Schema.compile(type) do
+        {:ok, s} ->
+          s
+
+        {:error, reason} ->
+          raise CompileError,
+            file: file,
+            line: line,
+            description: "invalid global type #{inspect(type)} for #{inspect(name)}: #{inspect(reason)}"
+      end
+
+    readonly = Keyword.get(opts, :readonly, true)
+
+    unless is_boolean(readonly) do
+      raise CompileError,
+        file: file,
+        line: line,
+        description: "global #{inspect(name)} :readonly option must be boolean, got: #{inspect(readonly)}"
+    end
+
+    has_default? = Keyword.has_key?(opts, :default)
+    default_val = Keyword.get(opts, :default)
+
+    encoded_default =
+      if has_default? do
+        case Refract.Globals.encode_value(type, schema.byte_size, default_val) do
+          {:ok, bin} ->
+            bin
+
+          {:error, reason} ->
+            raise CompileError,
+              file: file,
+              line: line,
+              description:
+                "invalid default #{inspect(default_val)} for global #{inspect(name)} (#{inspect(type)}): #{inspect(reason)}"
+        end
+      else
+        nil
+      end
+
+    %{
+      id: id,
+      name: name_str,
+      type: type,
+      byte_size: schema.byte_size,
+      readonly: readonly,
+      has_default: has_default?,
+      default: default_val,
+      encoded_default: encoded_default,
+      file: file,
+      line: line
+    }
+  end
+
+  defp valid_global_type?(t) when t in @allowed_scalar_globals, do: true
+  defp valid_global_type?({:string, n}) when is_integer(n) and n > 0, do: true
+  defp valid_global_type?({:bytes, n}) when is_integer(n) and n > 0, do: true
+
+  defp valid_global_type?({:array, elem, n}) when is_integer(n) and n > 0 do
+    valid_global_array_elem?(elem)
+  end
+
+  defp valid_global_type?(_), do: false
+
+  defp valid_global_array_elem?(t)
+       when t in [:bool, :u8, :u16, :u32, :u64, :i8, :i16, :i32, :i64, :be16, :be32, :be64, :ipv4],
+       do: true
+
+  defp valid_global_array_elem?({:bytes, n}) when is_integer(n) and n > 0, do: true
+  defp valid_global_array_elem?({:string, n}) when is_integer(n) and n > 0, do: true
+  defp valid_global_array_elem?(_), do: false
+
+  @doc false
+  def __build_c_preamble__(%{code: code} = inline, file, line) when is_binary(code) do
+    %{
+      code: code,
+      file: Map.get(inline, :file) || file,
+      line: Map.get(inline, :line) || line
+    }
+  end
+
+  def __build_c_preamble__(code, file, line) when is_binary(code) do
+    %{code: code, file: file, line: line}
+  end
+
+  def __build_c_preamble__(other, file, line) do
+    raise CompileError,
+      file: file,
+      line: line,
+      description: "c_preamble/1 expects ~BPFC\"\"\"...\"\"\" or a binary string, got: #{inspect(other)}"
+  end
+
   @doc false
   def __begin_scope__(mod, file, line) do
     if not Module.get_attribute(mod, :__refract_in_hook__) do
@@ -556,6 +762,12 @@ defmodule Refract.DSL do
           msg = errors |> Enum.map(&IR.format_error/1) |> Enum.join("\n  - ")
           raise ArgumentError, "Refract IR validation failed:\n  - " <> msg
 
+        {:error, msg} when is_binary(msg) ->
+          raise CompileError,
+            file: env.file,
+            line: env.line,
+            description: msg
+
         {:error, reason} ->
           raise CompileError,
             file: env.file,
@@ -565,6 +777,7 @@ defmodule Refract.DSL do
 
     compiled_ir = Map.get(compiled, :ir, ir_module)
     source_map = Map.get(compiled, :source_map, %{})
+    c_source = Map.get(compiled, :c_source)
 
     headers_by_prog =
       Map.new(compiled_ir.programs, fn %Program{} = p ->
@@ -583,16 +796,20 @@ defmodule Refract.DSL do
       @__refract_elf__ unquote(compiled.elf)
       @__refract_ir__ unquote(Macro.escape(compiled_ir))
       @__refract_source_map__ unquote(Macro.escape(source_map))
+      @__refract_c_source__ unquote(c_source)
       @__refract_meta__ unquote(Macro.escape(meta))
 
       @doc """
       Returns AOT-compiled eBPF artifacts embedded at compile time:
-      `:elf`, `:ir`, `:source_map`, `:maps`, `:programs`, `:compiler`, or `:meta`.
+      `:elf`, `:ir`, `:source_map`, `:c_source`, `:maps`, `:globals`,
+      `:programs`, `:compiler`, or `:meta`.
       """
       def __refract__(:elf), do: @__refract_elf__
       def __refract__(:ir), do: @__refract_ir__
       def __refract__(:source_map), do: @__refract_source_map__
+      def __refract__(:c_source), do: @__refract_c_source__
       def __refract__(:maps), do: @__refract_ir__.maps
+      def __refract__(:globals), do: @__refract_ir__.globals
       def __refract__(:programs), do: @__refract_ir__.programs
       def __refract__(:compiler), do: @__refract_compiler__
       def __refract__(:meta), do: @__refract_meta__
