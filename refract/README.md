@@ -1,10 +1,12 @@
-# Refract (`:refract`)
+# Refract
 
 [![Hex.pm](https://img.shields.io/hexpm/v/refract.svg?style=flat&color=blue)](https://hex.pm/packages/refract)
 
-Pure-Elixir eBPF compiler, fused `Plug` pipeline DSL, and OTP-managed `libbpf 1.5` runtime with zero `clang` or LLVM dependencies.
+Pure-Elixir eBPF compiler, fused Plug pipeline DSL, and OTP-managed libbpf 1.5 runtime with zero clang or LLVM dependencies.
 
-## 1. App-Scoped `cgroup` Policy + `scope ports:`
+## 1. App-Scoped Cgroup Policy
+
+Scope rules to specific ports inside a cgroup hook and verify them locally on macOS or Linux.
 
 ```elixir
 defmodule MyApp.EgressPolicy do
@@ -38,7 +40,9 @@ res.action
 #=> :drop
 ```
 
-## 2. Attach to Apps, NICs, or an OTP `Supervisor` (Auto-Detaches on Exit)
+## 2. OTP Supervision and Multi-Target Attach
+
+Attach to NICs, systemd services, cgroups, or PIDs. Programs detach automatically when the process or supervisor exits.
 
 ```elixir
 # Single service / cgroup / PID
@@ -64,9 +68,9 @@ children = [
 Supervisor.start_link(children, strategy: :one_for_one)
 ```
 
-## 3. Pure-Elixir TLS SNI Filtering (`Refract.Plugs.TLSSNI`)
+## 3. Pure-Elixir TLS SNI Filtering
 
-Zero-`clang` `tcx` / `cgroup` SNI filtering backed by reversed-FQDN `LPM_TRIE` (exact + arbitrary-depth `*.suffix` wildcards) and a 5-tuple `LRU_HASH` flow cache with `TCP SYN` reset:
+Zero-clang SNI filtering on TCX and cgroup hooks backed by a reversed-FQDN LPM trie and a 5-tuple LRU flow cache with TCP SYN reset.
 
 ```elixir
 defmodule MyEdge.EgressSNI do
@@ -107,9 +111,12 @@ res.action
 :ok = Refract.map_delete_domain(srv, "blocked_domains", "*.blocked.org")
 ```
 
-For strict allowlists, declare `allowlist :allowed_domains, type: :lpm_domain` and pass `mode: :allowlist, ech_action: :drop, split_action: :drop`. For 64-extension `bpf_iter_num`, IPv6/VLAN, and optional `tproxy_port` punt, use `RefractC.Plugs.TLSSNI` in [`:refract_c`](../refract_c/README.md).
+- For strict allowlists, declare `allowlist :allowed_domains, type: :lpm_domain` and pass `mode: :allowlist, ech_action: :drop, split_action: :drop`.
+- For 64-extension `bpf_iter_num`, IPv6, VLAN, and optional TPROXY punt, use `RefractC.Plugs.TLSSNI` in [refract_c](../refract_c/README.md).
 
-## 4. Multi-Hook NIC Policy, Atomic Hot-Swap, and Live Zero-Downtime Debug
+## 4. Multi-Hook NIC Policy, Hot-Swap, and Live Debug
+
+Attach multiple hooks from one module, hot-swap atomically with maps preserved, and sample live ring buffer traces in IEx.
 
 ```elixir
 defmodule MyEdge.Gateway do
@@ -150,7 +157,9 @@ end
 :ok = Refract.detach(srv)
 ```
 
-## 5. `:auto`, `uprobe`, `autoload:`, BTF `globals:`, `prog_arrays:`, and Custom Compilers
+## 5. Advanced Hooks, BTF Globals, and Custom Compilers
+
+Auto-attach tracing hooks, conditional autoload, runtime BTF globals, tail calls, uprobes, packed schemas, dynamic pipelines, and custom compiler backends.
 
 ```elixir
 # Auto-attach fentry/kprobe/uprobe/LSM/iter with conditional autoload, BTF globals, and tail calls
@@ -220,9 +229,9 @@ end
 
 ## Requirements
 
-- Elixir >= 1.17, Erlang/OTP >= 27
-- Linux runtime (NIF): kernel >= 5.10 (6.6+ for TCX), `libbpf` >= 1.4 (`libbpf-dev`), `libelf-dev`, `zlib1g-dev`, C11 compiler (`cc`)
-- macOS: skips Linux NIF automatically and runs compiler, simulator, and unit tests natively
+- Elixir >= 1.17 and Erlang/OTP >= 27
+- Linux runtime (NIF): kernel >= 5.10 (6.6+ for TCX), libbpf >= 1.4 (`libbpf-dev`), `libelf-dev`, `zlib1g-dev`, and a C11 compiler (`cc`)
+- macOS: skips the Linux NIF automatically and runs the compiler, simulator, and unit tests natively
 
 ## Building and Testing
 

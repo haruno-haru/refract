@@ -1,10 +1,17 @@
-# Refract C Compiler (`:refract_c`)
+# Refract C Compiler
 
 [![Hex.pm](https://img.shields.io/hexpm/v/refract_c.svg?style=flat&color=blue)](https://hex.pm/packages/refract_c)
 
-Optional C CO-RE companion for [`:refract`](../refract/README.md): `use RefractC`, `~BPFC"""..."""` inline C with exact `#line` Elixir error mapping, typed `.rodata`/`.data`/`.bss` `global/3`, static BPF `.bpf.o` linking via `link_objects:`, and `RefractC.Plugs.TLSSNI`.
+Optional C CO-RE compiler companion for [refract](../refract/README.md).
 
-## 1. Hybrid Elixir + Inline C (`use RefractC`, `global/3`, `c_preamble`, `~BPFC`)
+- Inline C blocks (`use RefractC`, `~BPFC`) with exact `#line` Elixir error mapping
+- Typed `.rodata`, `.data`, and `.bss` globals via `global/3`
+- Static linking for BPF-target `.bpf.o` objects via `link_objects:`
+- Full C CO-RE TLS SNI plug (`RefractC.Plugs.TLSSNI`)
+
+## 1. Hybrid Elixir and Inline C
+
+Combine standard plugs with inline C blocks, shared C preambles, header includes, macros, and typed globals.
 
 ```elixir
 defmodule MyEdge.HybridFilter do
@@ -67,11 +74,20 @@ IO.puts(MyEdge.HybridFilter.__refract__(:c_source))
 :ok = Refract.put_global(srv, :debug_mode, false)
 ```
 
-Supported `global/3` types: `:bool`, `:u8`..`:u64`, `:i8`..`:i64`, `:be16`/`:be32`/`:be64`, `:ipv4`, `:ipv6`, `:mac`, `{:string, n}`, `{:bytes, n}`, `{:array, elem_type, n}`.
+Supported `global/3` types:
 
-## 2. Full C CO-RE TLS SNI (`RefractC.Plugs.TLSSNI`)
+- Scalars: `:bool`, `:u8`..`:u64`, `:i8`..`:i64`, `:be16`, `:be32`, `:be64`
+- Network addresses: `:ipv4`, `:ipv6`, `:mac`
+- Fixed-length buffers and arrays: `{:string, n}`, `{:bytes, n}`, `{:array, elem_type, n}`
 
-64-extension `bpf_iter_num` loop, IPv4 + IPv6, 802.1Q/802.1ad VLANs, ECH (`0xFE0D`), optional `tproxy_port` fwmark punt for split PQ `ClientHello` reassembly, reversed-FQDN `LPM_TRIE`, 5-tuple `LRU_HASH` + `TCP SYN` reset, and `.rodata` policy globals:
+## 2. Full C CO-RE TLS SNI
+
+Extended TLS SNI filter implemented in C CO-RE via `RefractC.Plugs.TLSSNI`.
+
+- 64-extension `bpf_iter_num` loop covering post-quantum ClientHello payloads
+- IPv4, IPv6, and 802.1Q / 802.1ad VLAN support
+- ECH (`0xFE0D`) policy and optional `tproxy_port` fwmark punt for split ClientHello reassembly
+- Reversed-FQDN LPM trie, 5-tuple LRU flow cache with TCP SYN reset, and `.rodata` policy globals
 
 ```elixir
 defmodule MyEdge.FullSNI do
@@ -98,9 +114,9 @@ defmodule MyEdge.FullSNI do
 end
 ```
 
-## 3. Static BPF Object Linking (`link_objects:`)
+## 3. Static BPF Object Linking
 
-Statically link precompiled BPF-target `.bpf.o` objects (`EM_BPF`, `ET_REL`) via `bpftool gen object`. Only kernel BPF `.bpf.o` objects are accepted; userspace native `libc`/`.so` binaries cannot be linked into Linux kernel eBPF.
+Statically link precompiled BPF-target `.bpf.o` objects (`EM_BPF`, `ET_REL`) via `bpftool gen object`. Userspace native `.so` or libc binaries are rejected because Linux kernel eBPF only links BPF objects.
 
 ```elixir
 defmodule MyEdge.LinkedFilter do
@@ -120,22 +136,24 @@ defmodule MyEdge.LinkedFilter do
 end
 ```
 
-## 4. What Is In Scope Inside `~BPFC"""..."""`
+## 4. Scope Inside Inline C Blocks
 
-**`Refract`-injected variables and return macros:**
+Variables and return macros injected by Refract:
 
-- `ctx`: `struct xdp_md *` (`xdp`), `struct __sk_buff *` (`tcx`/`cgroup`), `void *` (`trace`)
-- `struct refract_pkt pkt` (`xdp`/`tcx`/`cgroup`): `data`, `data_end`, `len`, `eth_proto`, `ip_version`, `proto`, `ipv4_src`, `ipv4_dst`, `ipv6_src[16]`, `ipv6_dst[16]`, `sport`, `dport`, `sport_be`, `dport_be`, `l3_off`, `l4_off`, `tcp_flags`, `eth_ok`, `ipv4_ok`, `ipv6_ok`, `ipv4_invalid`, `l4_ok`
-- Declared maps (`&dropped`, `&bad_ips`, `&alerts`) and `global` variables (`target_port`, `target_comm`, ...) by exact name
-- Return macros: `REFRACT_CONT` (next plug, implicit on fallthrough), `REFRACT_PASS`, `REFRACT_DROP`, `REFRACT_STOP` (return hook `default`)
+- `ctx`: `struct xdp_md *` (`xdp`), `struct __sk_buff *` (`tcx` / `cgroup`), or `void *` (`trace`)
+- `struct refract_pkt pkt` (`xdp` / `tcx` / `cgroup`): `data`, `data_end`, `len`, `eth_proto`, `ip_version`, `proto`, `ipv4_src`, `ipv4_dst`, `ipv6_src[16]`, `ipv6_dst[16]`, `sport`, `dport`, `sport_be`, `dport_be`, `l3_off`, `l4_off`, `tcp_flags`, `eth_ok`, `ipv4_ok`, `ipv6_ok`, `ipv4_invalid`, `l4_ok`
+- Declared maps (`&dropped`, `&bad_ips`, `&alerts`) and `global` variables (`target_port`, `target_comm`, etc.) by exact name
+- Return macros: `REFRACT_CONT` (next plug, implicit on fallthrough), `REFRACT_PASS`, `REFRACT_DROP`, `REFRACT_STOP` (return hook default)
 
-**Standard Linux / `libbpf` headers and helpers already included:**
+Standard Linux and libbpf headers already included:
 
-- `"vmlinux.h"` (Linux CO-RE) or portable BPF UAPI types (standalone / macOS AOT)
+- `"vmlinux.h"` on Linux CO-RE, or portable BPF UAPI types for standalone and macOS AOT builds
 - `<bpf/bpf_helpers.h>`: `bpf_map_lookup_elem`, `bpf_map_update_elem`, `bpf_map_delete_elem`, `bpf_ringbuf_reserve`, `bpf_ringbuf_submit`, `bpf_ringbuf_discard`, `bpf_skb_load_bytes`, `bpf_ktime_get_ns`, `bpf_get_current_pid_tgid`, `bpf_get_current_comm`, `bpf_tail_call`, `bpf_printk`, `bpf_for` (see `man 7 bpf-helpers`)
 - `<bpf/bpf_endian.h>`: `bpf_htons`, `bpf_ntohs`, `bpf_htonl`, `bpf_ntohl`
 
-## 5. Raw C CO-RE Compilation (`{:c, source}`)
+## 5. Raw C CO-RE Compilation
+
+Compile and attach standalone C eBPF source strings directly with `{:c, source}`.
 
 ```elixir
 c_src = """
@@ -167,9 +185,9 @@ end
 
 ## Requirements
 
-- Elixir >= 1.17, Erlang/OTP >= 27
-- `clang` with `-target bpf` support (works on both Linux and macOS)
-- `bpftool` + `/sys/kernel/btf/vmlinux` on Linux for CO-RE `vmlinux.h` generation and `link_objects:` static linking
+- Elixir >= 1.17 and Erlang/OTP >= 27
+- clang with `-target bpf` support (works on both Linux and macOS)
+- `bpftool` and `/sys/kernel/btf/vmlinux` on Linux for CO-RE `vmlinux.h` generation and `link_objects:` static linking
 
 ## Building and Testing
 

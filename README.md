@@ -3,11 +3,13 @@
 [![Hex.pm](https://img.shields.io/hexpm/v/refract.svg?style=flat&color=blue&label=refract)](https://hex.pm/packages/refract)
 [![Hex.pm](https://img.shields.io/hexpm/v/refract_c.svg?style=flat&color=blue&label=refract_c)](https://hex.pm/packages/refract_c)
 
-Live-compiled, hot-swappable eBPF compiler, fused `Plug` pipeline DSL, and OTP-managed runtime for Elixir/BEAM.
+Live-compiled, hot-swappable eBPF compiler, fused Plug pipeline DSL, and OTP-managed runtime for Elixir and BEAM.
 
 ## What You Can Write
 
-### 1. Pure-Elixir Policy (Zero `clang`, AOT-Embedded on macOS and Linux)
+### 1. Pure-Elixir Policy
+
+Zero clang required. Compiles AOT on macOS and Linux and embeds the BPF ELF inside the BEAM module.
 
 ```elixir
 defmodule MyEdge.Gateway do
@@ -55,7 +57,9 @@ res.action
 :ok = Refract.detach(sup)
 ```
 
-### 2. Hybrid Elixir + Inline C CO-RE (`use RefractC`, `~BPFC`, Typed `global/3`, `TLSSNI`)
+### 2. Hybrid Elixir and Inline C CO-RE
+
+Mix declarative plugs with inline C blocks, typed BTF globals, static BPF object linking, and full C TLS SNI filtering.
 
 ```elixir
 defmodule MyEdge.HybridPolicy do
@@ -124,13 +128,24 @@ IO.puts(MyEdge.HybridPolicy.__refract__(:c_source))
 
 ## Packages
 
-### [`:refract`](refract/README.md)
+### [refract](refract/README.md)
 
-Pure-Elixir eBPF compiler (`Refract.Compiler.Pure`), fused `Refract.Plug` DSL (`use Refract`), pure-Elixir `Refract.Plugs.TLSSNI`, `Refract.Globals`, `Refract.Schema`, `Refract.Sim`/`Refract.Test`, and C11 `libbpf 1.5` runtime (`XDP`, `TCX`, `cgroup_skb`, `tracepoint`, `kprobe`, `uprobe`, `fentry`/`fexit`, `lsm`, `iter`, `PROG_ARRAY`, atomic hot-swap, `enif_select` ring buffers, OTP `Supervisor`). Zero `clang` or LLVM dependencies.
+Core package with zero clang or LLVM dependencies.
 
-### [`:refract_c`](refract_c/README.md)
+- Pure-Elixir eBPF compiler (`Refract.Compiler.Pure`) and fused Plug pipeline DSL (`use Refract`)
+- Pure-Elixir TLS SNI filtering (`Refract.Plugs.TLSSNI`), typed schemas (`Refract.Schema`), and BTF globals (`Refract.Globals`)
+- Local simulator and Linux kernel parity test harness (`Refract.Sim`, `Refract.Test`)
+- C11 libbpf 1.5 runtime supporting XDP, TCX, cgroup_skb, tracepoint, kprobe, uprobe, fentry/fexit, LSM, iter, and PROG_ARRAY
+- Atomic hot-swap, `enif_select` ring buffers, and OTP supervision
 
-Optional C CO-RE compiler companion (`use RefractC`, `~BPFC"""..."""` with `#line` Elixir mapping, typed `global/3`, `c_preamble`, `include_dirs`/`includes`/`defines`, `link_objects:` for BPF-target `.bpf.o` objects via `bpftool gen object`, cached `vmlinux.h`, and `RefractC.Plugs.TLSSNI` with `bpf_iter_num` 64 extensions, IPv6/VLAN, and optional `tproxy_port`). Auto-discovered by `:refract` when added to `deps`.
+### [refract_c](refract_c/README.md)
+
+Optional C CO-RE compiler companion, auto-discovered by `:refract` when added to `deps`.
+
+- Inline C blocks (`use RefractC`, `~BPFC`) with exact `#line` Elixir error mapping
+- Typed `.rodata`, `.data`, and `.bss` globals via `global/3`, plus `c_preamble`, includes, and defines
+- Static linking for BPF-target `.bpf.o` objects via `link_objects:` and cached `vmlinux.h`
+- Full C TLS SNI plug (`RefractC.Plugs.TLSSNI`) with 64-extension `bpf_iter_num`, IPv6, VLAN, ECH, and optional TPROXY punt
 
 ## Building and Testing
 
