@@ -280,7 +280,10 @@ defmodule Refract.Schema do
            kind: :array,
            byte_size: total_size,
            fields: fields,
-           fingerprint: hash_schema(:array, total_size, [%{name: :array, type: spec, offset: 0, size: total_size, endian: :raw}]),
+           fingerprint:
+             hash_schema(:array, total_size, [
+               %{name: :array, type: spec, offset: 0, size: total_size, endian: :raw}
+             ]),
            children: %{elem: elem_schema}
          }}
 
@@ -298,7 +301,7 @@ defmodule Refract.Schema do
   end
 
   def compile(fields_kw) when is_list(fields_kw) do
-    compile_struct_fields(fields_kw, 0, [], %{}, MapSet.new())
+    compile_struct_fields(fields_kw, 0, [], %{}, %{})
   end
 
   def compile({}) do
@@ -711,7 +714,7 @@ defmodule Refract.Schema do
       name == nil ->
         {:error, {:invalid_field_name, nil}}
 
-      MapSet.member?(seen, name) ->
+      Map.has_key?(seen, name) ->
         {:error, {:duplicate_field_name, name}}
 
       field_spec == :none ->
@@ -735,7 +738,7 @@ defmodule Refract.Schema do
               offset + child.byte_size,
               [entry | acc_fields],
               Map.put(children, name, child),
-              MapSet.put(seen, name)
+              Map.put(seen, name, true)
             )
 
           {:error, reason} ->
@@ -796,12 +799,23 @@ defmodule Refract.Schema do
   defp field_endian(%__MODULE__{kind: :primitive, fields: [%{endian: endian}]}), do: endian
   defp field_endian(%__MODULE__{}), do: :raw
 
-  defp do_field_offset(%__MODULE__{kind: :array, spec: {:array, elem_spec, n}, children: %{elem: elem}}, [idx | tail], base_off)
+  defp do_field_offset(
+         %__MODULE__{kind: :array, spec: {:array, elem_spec, n}, children: %{elem: elem}},
+         [idx | tail],
+         base_off
+       )
        when is_integer(idx) and idx >= 0 and idx < n do
     off = base_off + idx * elem.byte_size
 
     if tail == [] do
-      {:ok, %{name: idx, type: elem_spec, offset: off, size: elem.byte_size, endian: field_endian(elem)}}
+      {:ok,
+       %{
+         name: idx,
+         type: elem_spec,
+         offset: off,
+         size: elem.byte_size,
+         endian: field_endian(elem)
+       }}
     else
       do_field_offset(elem, tail, off)
     end
@@ -811,7 +825,11 @@ defmodule Refract.Schema do
     {:error, {:unknown_field, idx}}
   end
 
-  defp do_field_offset(%__MODULE__{kind: :array, spec: {:array, elem_spec, n}, children: %{elem: elem}}, idx, base_off)
+  defp do_field_offset(
+         %__MODULE__{kind: :array, spec: {:array, elem_spec, n}, children: %{elem: elem}},
+         idx,
+         base_off
+       )
        when is_integer(idx) and idx >= 0 and idx < n do
     {:ok,
      %{
@@ -866,7 +884,11 @@ defmodule Refract.Schema do
     encode_primitive(spec, value, opts)
   end
 
-  defp do_encode(%__MODULE__{kind: :array, spec: {:array, _elem_spec, n} = spec, children: %{elem: elem}}, value, opts) do
+  defp do_encode(
+         %__MODULE__{kind: :array, spec: {:array, _elem_spec, n} = spec, children: %{elem: elem}},
+         value,
+         opts
+       ) do
     cond do
       not is_list(value) ->
         {:error, {:invalid_array_value, spec, value}}
@@ -889,7 +911,10 @@ defmodule Refract.Schema do
         |> case do
           {:ok, bins} ->
             pad_slots = n - length(value)
-            pad_bin = if pad_slots > 0, do: :binary.copy(<<0>>, pad_slots * elem.byte_size), else: <<>>
+
+            pad_bin =
+              if pad_slots > 0, do: :binary.copy(<<0>>, pad_slots * elem.byte_size), else: <<>>
+
             {:ok, IO.iodata_to_binary([Enum.reverse(bins), pad_bin])}
 
           {:error, _} = err ->
@@ -960,7 +985,7 @@ defmodule Refract.Schema do
 
   defp normalize_struct_input(value) when is_list(value) do
     if Keyword.keyword?(value) do
-      check_duplicate_kw_keys(value, MapSet.new(), %{})
+      check_duplicate_kw_keys(value, %{}, %{})
     else
       {:error, {:invalid_struct_value, value}}
     end
@@ -971,10 +996,10 @@ defmodule Refract.Schema do
   defp check_duplicate_kw_keys([], _seen, acc), do: {:ok, acc}
 
   defp check_duplicate_kw_keys([{k, v} | rest], seen, acc) do
-    if MapSet.member?(seen, k) do
+    if Map.has_key?(seen, k) do
       {:error, {:duplicate_field, k}}
     else
-      check_duplicate_kw_keys(rest, MapSet.put(seen, k), Map.put(acc, k, v))
+      check_duplicate_kw_keys(rest, Map.put(seen, k, true), Map.put(acc, k, v))
     end
   end
 
@@ -1296,7 +1321,10 @@ defmodule Refract.Schema do
     decode_primitive(spec, bin)
   end
 
-  defp do_decode(%__MODULE__{kind: :array, spec: {:array, _elem_spec, n}, children: %{elem: elem}}, bin) do
+  defp do_decode(
+         %__MODULE__{kind: :array, spec: {:array, _elem_spec, n}, children: %{elem: elem}},
+         bin
+       ) do
     elem_size = elem.byte_size
 
     0..(n - 1)

@@ -1,0 +1,63 @@
+name: macos-arm64
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.livemd'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.livemd'
+      - '.github/FUNDING.yml'
+      - '.github/workflows/linux-*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mix_test:
+    runs-on: macos-15
+    env:
+      OTP_VERSION: "27.3.4"
+      ELIXIR_VERSION: "1.17.3"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install LLVM for BPF target
+        run: brew install llvm
+
+      - name: Install OTP and Elixir
+        run: |
+          curl -fsSO https://elixir-lang.org/install.sh
+          sh install.sh "elixir@${ELIXIR_VERSION}" "otp@${OTP_VERSION}"
+
+      - name: Compile and Test (refract)
+        working-directory: refract
+        run: |
+          export OTP_MAIN_VER="${OTP_VERSION%%.*}"
+          export PATH="$HOME/.elixir-install/installs/otp/${OTP_VERSION}/bin:$HOME/.elixir-install/installs/elixir/${ELIXIR_VERSION}-otp-${OTP_MAIN_VER}/bin:$PATH"
+
+          mix local.hex --force
+          mix local.rebar --force
+
+          mix deps.get
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix test
+
+      - name: Compile and Test (refract_c)
+        working-directory: refract_c
+        run: |
+          export OTP_MAIN_VER="${OTP_VERSION%%.*}"
+          export PATH="$(brew --prefix llvm)/bin:$HOME/.elixir-install/installs/otp/${OTP_VERSION}/bin:$HOME/.elixir-install/installs/elixir/${ELIXIR_VERSION}-otp-${OTP_MAIN_VER}/bin:$PATH"
+
+          mix deps.get
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix test

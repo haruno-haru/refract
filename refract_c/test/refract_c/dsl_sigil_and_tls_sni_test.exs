@@ -20,7 +20,8 @@ defmodule RefractC.DslSigilAndTlsSniTest do
       assert %InlineC{code: "return REFRACT_PASS;", file: file1, line: ^single_line} = ic1
       assert file1 == __ENV__.file
 
-      heredoc_first_body_line = __ENV__.line + 2
+      heredoc_first_body_line = __ENV__.line + 3
+
       ic2 = ~BPFC"""
       int x = 1;
       return REFRACT_CONT;
@@ -189,7 +190,9 @@ defmodule RefractC.DslSigilAndTlsSniTest do
       elf = mod_name.__refract__(:elf)
       c_src = mod_name.__refract__(:c_source)
 
-      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+               elf
+
       assert mod_name.__refract__(:compiler) == Refract.Compiler.C
       assert is_binary(c_src)
       assert c_src =~ ~s(#include "custom_policy_defs.h")
@@ -209,36 +212,40 @@ defmodule RefractC.DslSigilAndTlsSniTest do
     end
 
     test "misusing RefractC.Plugs.TLSSNI or ~BPFC inside use Refract fails cleanly at compile time" do
-      assert_raise CompileError, ~r/RefractC\.Plugs\.TLSSNI requires :refract_c; switch 'use Refract' to 'use RefractC'/, fn ->
-        Code.compile_string("""
-        defmodule RefractC.PureMisuseTLSSNI do
-          use Refract
+      assert_raise CompileError,
+                   ~r/RefractC\.Plugs\.TLSSNI requires :refract_c; switch 'use Refract' to 'use RefractC'/,
+                   fn ->
+                     Code.compile_string("""
+                     defmodule RefractC.PureMisuseTLSSNI do
+                       use Refract
 
-          blocklist :blocked_domains, type: :lpm_domain, max_entries: 64
+                       blocklist :blocked_domains, type: :lpm_domain, max_entries: 64
 
-          tcx :egress, direction: :egress do
-            plug RefractC.Plugs.TLSSNI, domains: :blocked_domains
-            default :pass
-          end
-        end
-        """)
-      end
+                       tcx :egress, direction: :egress do
+                         plug RefractC.Plugs.TLSSNI, domains: :blocked_domains
+                         default :pass
+                       end
+                     end
+                     """)
+                   end
 
-      assert_raise CompileError, ~r/requires :refract_c; switch 'use Refract' to 'use RefractC'/, fn ->
-        Code.compile_string("""
-        defmodule RefractC.PureMisuseInlineC do
-          use Refract
-          import RefractC.Sigils
+      assert_raise CompileError,
+                   ~r/requires :refract_c; switch 'use Refract' to 'use RefractC'/,
+                   fn ->
+                     Code.compile_string("""
+                     defmodule RefractC.PureMisuseInlineC do
+                       use Refract
+                       import RefractC.Sigils
 
-          xdp :ingress do
-            plug ~BPFC\"\"\"
-            return REFRACT_PASS;
-            \"\"\"
-            default :pass
-          end
-        end
-        """)
-      end
+                       xdp :ingress do
+                         plug ~BPFC\"\"\"
+                         return REFRACT_PASS;
+                         \"\"\"
+                         default :pass
+                       end
+                     end
+                     """)
+                   end
     end
   end
 
@@ -249,15 +256,23 @@ defmodule RefractC.DslSigilAndTlsSniTest do
       assert {:error, {:link_object_not_found, "/nonexistent/helper.bpf.o"}} =
                C.link_objects(fake_bpf_hdr, ["/nonexistent/helper.bpf.o"])
 
-      tmp_dir = Path.join(System.tmp_dir!(), "refractc_link_test_#{System.unique_integer([:positive])}")
+      tmp_dir =
+        Path.join(System.tmp_dir!(), "refractc_link_test_#{System.unique_integer([:positive])}")
+
       File.mkdir_p!(tmp_dir)
       on_exit(fn -> File.rm_rf(tmp_dir) end)
 
       # Fake x86_64 ET_DYN shared object (.so)
       fake_so = Path.join(tmp_dir, "libc.so.6")
-      File.write!(fake_so, <<0x7F, "ELF", 2, 1, 1, 0, 0::64, 3::little-16, 62::little-16, 0::384>>)
 
-      assert {:error, {:invalid_link_object, ^fake_so, msg}} = C.link_objects(fake_bpf_hdr, [fake_so])
+      File.write!(
+        fake_so,
+        <<0x7F, "ELF", 2, 1, 1, 0, 0::64, 3::little-16, 62::little-16, 0::384>>
+      )
+
+      assert {:error, {:invalid_link_object, ^fake_so, msg}} =
+               C.link_objects(fake_bpf_hdr, [fake_so])
+
       assert msg =~ "EM_BPF"
       assert msg =~ "userspace"
 
@@ -271,7 +286,9 @@ defmodule RefractC.DslSigilAndTlsSniTest do
 
     @tag skip: not (@has_clang and @has_bpftool)
     test "statically links external EM_BPF .bpf.o object via bpftool gen object" do
-      tmp_dir = Path.join(System.tmp_dir!(), "refractc_real_link_#{System.unique_integer([:positive])}")
+      tmp_dir =
+        Path.join(System.tmp_dir!(), "refractc_real_link_#{System.unique_integer([:positive])}")
+
       File.mkdir_p!(tmp_dir)
       on_exit(fn -> File.rm_rf(tmp_dir) end)
 
@@ -310,7 +327,10 @@ defmodule RefractC.DslSigilAndTlsSniTest do
       """)
 
       elf = mod_name.__refract__(:elf)
-      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+
+      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+               elf
+
       assert :binary.match(elf, "ext_is_blocked_port\0") != :nomatch
 
       if @verify_kernel do
@@ -401,7 +421,9 @@ defmodule RefractC.DslSigilAndTlsSniTest do
       elf = mod_name.__refract__(:elf)
       c_src = mod_name.__refract__(:c_source)
 
-      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+               elf
+
       assert c_src =~ "bpf_for(__ext_i, 0, 64)"
       assert c_src =~ "ETH_P_IPV6"
       assert c_src =~ "ETH_P_8021Q"
@@ -470,7 +492,8 @@ defmodule RefractC.DslSigilAndTlsSniTest do
         assert r4.action == :drop
 
         # 5. Split ClientHello dropped on :egress, punted (passes w/ mark) on :app_egress
-        pkt_split = Packet.tls_client_hello(sni: "api.github.com", split_before_sni: true, sport: 51_005)
+        pkt_split =
+          Packet.tls_client_hello(sni: "api.github.com", split_before_sni: true, sport: 51_005)
 
         assert {:ok, r5} =
                  BpfTest.run(mod_name, :egress, pkt_split,

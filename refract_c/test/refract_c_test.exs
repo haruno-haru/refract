@@ -41,7 +41,9 @@ defmodule RefractCTest do
 
     File.write!(Path.join(tmp_dir, "vmlinux.h"), "typedef unsigned int __u32;\n")
     assert {:ok, ^tmp_dir} = RefractC.ensure_vmlinux_h(vmlinux_dir: tmp_dir, bpftool: nil)
-    assert {:error, :clang_not_found} = RefractC.compile("int x(void) { return 0; }", clang: nil, vmlinux: false)
+
+    assert {:error, :clang_not_found} =
+             RefractC.compile("int x(void) { return 0; }", clang: nil, vmlinux: false)
 
     assert {:error, :clang_not_found} =
              RefractC.compile_timed("int x(void) { return 0; }", clang: nil, vmlinux: false)
@@ -82,7 +84,10 @@ defmodule RefractCTest do
       """
 
       assert {:ok, elf} = Refract.compile_c(valid_src, vmlinux: false)
-      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+
+      assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+               elf
+
       assert :binary.match(elf, "xdp_interop_pass\0") != :nomatch
 
       assert {:ok, elf2, elapsed_us} = RefractC.compile_timed(valid_src, vmlinux: false)

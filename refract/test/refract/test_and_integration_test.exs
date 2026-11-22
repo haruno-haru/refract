@@ -36,7 +36,9 @@ defmodule Refract.TestAndIntegrationTest do
       assert {:ok, :sim} = BpfTest.resolve_mode([mode: :sim], {:unix, :linux})
       assert {:ok, :kernel} = BpfTest.resolve_mode([mode: :kernel], {:unix, :linux})
       assert {:ok, :both} = BpfTest.resolve_mode([mode: :both], {:unix, :linux})
-      assert {:error, {:invalid_test_mode, :bogus}} = BpfTest.resolve_mode([mode: :bogus], {:unix, :linux})
+
+      assert {:error, {:invalid_test_mode, :bogus}} =
+               BpfTest.resolve_mode([mode: :bogus], {:unix, :linux})
     end
 
     test "decodes XDP, TCX, and tracepoint return codes" do
@@ -103,7 +105,10 @@ defmodule Refract.TestAndIntegrationTest do
 
     test "returns clean error on unknown hook" do
       pkt = Packet.tcp(dport: 443)
-      assert {:error, {:invalid_target, msg}} = BpfTest.run(MultiHookGateway, :nonexistent, pkt, mode: :sim)
+
+      assert {:error, {:invalid_target, msg}} =
+               BpfTest.run(MultiHookGateway, :nonexistent, pkt, mode: :sim)
+
       assert msg =~ "unknown hook"
     end
   end

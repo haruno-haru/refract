@@ -105,7 +105,8 @@ defmodule Refract.Globals do
       {:ok, "nginx"} = Refract.Globals.get_global(obj, :target_comm)
   """
   @spec get_global(term(), atom() | String.t(), keyword()) :: {:ok, term()} | {:error, term()}
-  def get_global(object, name, opts \\ []) when (is_atom(name) or is_binary(name)) and is_list(opts) do
+  def get_global(object, name, opts \\ [])
+      when (is_atom(name) or is_binary(name)) and is_list(opts) do
     key_name = normalize_name(name)
     lookup_fn = Keyword.get(opts, :lookup_map, &BpfMap.lookup/3)
 
@@ -299,7 +300,9 @@ defmodule Refract.Globals do
         {:ok, entry} ->
           case encode_value(entry.type, entry.size, value) do
             {:ok, encoded} ->
-              updated = Map.update(by_map, entry.map_name, [{entry, encoded}], &[{entry, encoded} | &1])
+              updated =
+                Map.update(by_map, entry.map_name, [{entry, encoded}], &[{entry, encoded} | &1])
+
               {:cont, {:ok, updated}}
 
             {:error, reason} ->

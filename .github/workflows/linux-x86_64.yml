@@ -1,0 +1,87 @@
+name: linux-x86_64
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.livemd'
+  push:
+    branches:
+      - main
+      - feature-*
+      - experimental-*
+      - test-*
+      - fix-*
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.livemd'
+      - '.github/FUNDING.yml'
+      - '.github/workflows/macos-*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mix_test:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          elixir-version: "1.17"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang llvm libbpf-dev libelf-dev zlib1g-dev linux-tools-common
+          sudo apt-get install -y bpftool || sudo apt-get install -y "linux-tools-$(uname -r)" || true
+
+      - name: Check README version alignment
+        run: python3 scripts/check_readme_version.py
+
+      - name: Compile, Test, Docs, and Package (refract)
+        working-directory: refract
+        run: |
+          mix deps.get
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix test
+          MIX_ENV=docs mix deps.get
+          MIX_ENV=docs mix docs --warnings-as-errors
+          mix hex.build
+          rm -f refract-*.tar
+
+      - name: Compile, Test, Docs, and Package (refract_c)
+        working-directory: refract_c
+        run: |
+          mix deps.get
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix test
+          MIX_ENV=docs mix deps.get
+          MIX_ENV=docs mix docs --warnings-as-errors
+          HEX_BUILD=1 mix hex.build
+          rm -f refract_c-*.tar
+
+      - name: Cache the dialyzer PLT
+        uses: actions/cache@v4
+        with:
+          path: |
+            refract/_build/dev/*.plt*
+            refract_c/_build/dev/*.plt*
+          key: plt-${{ runner.os }}-otp27-elixir1.17-${{ hashFiles('refract/mix.lock', 'refract_c/mix.lock') }}
+          restore-keys: plt-${{ runner.os }}-otp27-elixir1.17-
+
+      - name: Dialyzer (refract)
+        working-directory: refract
+        run: mix dialyzer --format short
+
+      - name: Dialyzer (refract_c)
+        working-directory: refract_c
+        run: mix dialyzer --format short

@@ -20,7 +20,8 @@ defmodule Refract.Compiler.CTest do
   end
 
   test "compile returns :clang_not_found when clang is unavailable" do
-    assert {:error, :clang_not_found} = C.compile("int x(void) { return 0; }", clang: nil, vmlinux: false)
+    assert {:error, :clang_not_found} =
+             C.compile("int x(void) { return 0; }", clang: nil, vmlinux: false)
   end
 
   test "compiles standalone C BPF program and captures diagnostics on syntax error" do
@@ -40,7 +41,10 @@ defmodule Refract.Compiler.CTest do
 
         assert {:ok, elf, elapsed_us} = C.compile_timed(valid_src, vmlinux: false)
         assert elapsed_us >= 0
-        assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+
+        assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+                 elf
+
         assert :binary.match(elf, "xdp_pass_only\0") != :nomatch
 
         assert {:error, {:clang_failed, status, diag}} =

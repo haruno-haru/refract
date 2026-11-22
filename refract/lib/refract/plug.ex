@@ -34,7 +34,7 @@ defmodule Refract.Plug do
 
   @doc """
   Expands a `{plug_module, raw_opts}` pair (or plug-expandable struct such as
-  `~BPFC"""..."""`) into `{maps, ops}`, annotating every emitted
+  `~BPFC\"""...\"""`) into `{maps, ops}`, annotating every emitted
   `%Refract.IR.Op{}` with its originating `plug`, `file`, and `line`.
   """
   def expand(plug_mod, raw_opts \\ [], meta \\ [])
@@ -101,10 +101,17 @@ defmodule Refract.Plug do
   def normalize_port_opts(opts) when is_list(opts) do
     {direction, raw_ports} =
       cond do
-        Keyword.has_key?(opts, :dport) -> {:dport, Keyword.fetch!(opts, :dport)}
-        Keyword.has_key?(opts, :sport) -> {:sport, Keyword.fetch!(opts, :sport)}
-        Keyword.has_key?(opts, :ports) -> {Keyword.get(opts, :direction, :dport), Keyword.fetch!(opts, :ports)}
-        true -> {:dport, []}
+        Keyword.has_key?(opts, :dport) ->
+          {:dport, Keyword.fetch!(opts, :dport)}
+
+        Keyword.has_key?(opts, :sport) ->
+          {:sport, Keyword.fetch!(opts, :sport)}
+
+        Keyword.has_key?(opts, :ports) ->
+          {Keyword.get(opts, :direction, :dport), Keyword.fetch!(opts, :ports)}
+
+        true ->
+          {:dport, []}
       end
 
     ports =

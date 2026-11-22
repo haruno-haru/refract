@@ -44,7 +44,8 @@ defmodule Refract.Probe do
     * `"5.15.0"` -> `{:ok, {5, 15, 0}}`
     * `"6.6"` -> `{:ok, {6, 6, 0}}`
   """
-  @spec parse_kernel_release(binary()) :: {:ok, kernel_version()} | {:error, :invalid_kernel_release}
+  @spec parse_kernel_release(binary()) ::
+          {:ok, kernel_version()} | {:error, :invalid_kernel_release}
   def parse_kernel_release(release) when is_binary(release) do
     case Regex.run(~r/\A(\d+)\.(\d+)(?:\.(\d+))?(?:[^0-9.].*|\z)/, release) do
       [_, maj_s, min_s] ->
@@ -133,6 +134,7 @@ defmodule Refract.Probe do
   defp evaluate_requirement(caps, feature) do
     if not linux_supported?(caps) do
       platform = Map.get(caps, :platform, :unknown)
+
       [
         "#{feature} requires Linux (detected platform #{inspect(platform)}); use Refract.Sim for local testing"
       ]
@@ -238,7 +240,8 @@ defmodule Refract.Probe do
     |> check_memlock(caps, ver, ver_str)
   end
 
-  defp evaluate_linux_feature(caps, feat) when feat in [:tracing, :fentry, :fexit, :fmod_ret, :iter] do
+  defp evaluate_linux_feature(caps, feat)
+       when feat in [:tracing, :fentry, :fexit, :fmod_ret, :iter] do
     ver = kernel_version(caps)
     ver_str = format_version(ver)
 
@@ -438,13 +441,16 @@ defmodule Refract.Probe do
   defp map_min_version(:hash), do: {{3, 19, 0}, "3.19"}
 
   defp check_base_bpf_caps(acc, caps) do
-    has_bpf = Map.get(caps, :cap_bpf, false) == true or Map.get(caps, :cap_sys_admin, false) == true
+    has_bpf =
+      Map.get(caps, :cap_bpf, false) == true or Map.get(caps, :cap_sys_admin, false) == true
 
     check_cond(acc, has_bpf, "missing CAP_BPF (or CAP_SYS_ADMIN); run with ambient caps or root")
   end
 
   defp check_net_bpf_caps(acc, caps) do
-    has_bpf = Map.get(caps, :cap_bpf, false) == true or Map.get(caps, :cap_sys_admin, false) == true
+    has_bpf =
+      Map.get(caps, :cap_bpf, false) == true or Map.get(caps, :cap_sys_admin, false) == true
+
     has_net = Map.get(caps, :cap_net_admin, false) == true
 
     check_cond(
@@ -455,7 +461,8 @@ defmodule Refract.Probe do
   end
 
   defp check_trace_bpf_caps(acc, caps) do
-    has_bpf = Map.get(caps, :cap_bpf, false) == true or Map.get(caps, :cap_sys_admin, false) == true
+    has_bpf =
+      Map.get(caps, :cap_bpf, false) == true or Map.get(caps, :cap_sys_admin, false) == true
 
     has_perf =
       Map.get(caps, :cap_perfmon, false) == true or Map.get(caps, :cap_sys_admin, false) == true

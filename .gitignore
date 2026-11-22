@@ -1,8 +1,13 @@
 _build/
+cover/
 deps/
 doc/
+.fetch
 priv/*.so
 erl_crash.dump
 *.ez
 *.beam
+refract-*.tar
+refract_c-*.tar
 .elixir_ls/
+.DS_Store

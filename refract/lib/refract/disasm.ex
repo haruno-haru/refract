@@ -106,7 +106,10 @@ defmodule Refract.Disasm do
         |> Enum.map(fn prog ->
           prog_sm = Map.get(sm_root, prog.name, %{})
           {:ok, insns} = decode(prog.code)
-          header = "<#{prog.name}> (section #{prog.section}, #{div(byte_size(prog.code), 8)} insns):"
+
+          header =
+            "<#{prog.name}> (section #{prog.section}, #{div(byte_size(prog.code), 8)} insns):"
+
           body = format_decoded(insns, prog_sm)
           header <> "\n" <> body
         end)
@@ -144,11 +147,10 @@ defmodule Refract.Disasm do
   Extracts executable program symbol slices from an ELF64 (`EM_BPF`) binary.
   """
   def extract_elf_programs(
-        <<0x7F, "ELF", 2::8, 1::8, _ver::8, _abi::8, _pad::64, _type::little-16,
-          247::little-16, _e_ver::little-32, _entry::little-64, _phoff::little-64,
-          shoff::little-64, _flags::little-32, _ehsize::little-16, _phent::little-16,
-          _phnum::little-16, shentsize::little-16, shnum::little-16, shstrndx::little-16,
-          _rest::binary>> = elf
+        <<0x7F, "ELF", 2::8, 1::8, _ver::8, _abi::8, _pad::64, _type::little-16, 247::little-16,
+          _e_ver::little-32, _entry::little-64, _phoff::little-64, shoff::little-64,
+          _flags::little-32, _ehsize::little-16, _phent::little-16, _phnum::little-16,
+          shentsize::little-16, shnum::little-16, shstrndx::little-16, _rest::binary>> = elf
       ) do
     shdrs =
       for i <- 0..(shnum - 1) do
@@ -191,8 +193,8 @@ defmodule Refract.Disasm do
 
         for i <- 0..(sym_count - 1),
             sym_off = symtab.offset + i * symtab.entsize,
-            <<st_name::little-32, st_info::8, _other::8, st_shndx::little-16,
-              st_value::little-64, st_size::little-64>> = binary_part(elf, sym_off, 24),
+            <<st_name::little-32, st_info::8, _other::8, st_shndx::little-16, st_value::little-64,
+              st_size::little-64>> = binary_part(elf, sym_off, 24),
             (st_info &&& 0xF) == 2 and st_size > 0 do
           sec = Map.fetch!(shdr_by_idx, st_shndx)
           code = binary_part(elf, sec.offset + st_value, st_size)
@@ -233,8 +235,8 @@ defmodule Refract.Disasm do
          acc
        ) do
     dst = regs &&& 0xF
-    src = (regs >>> 4) &&& 0xF
-    imm64 = (hi <<< 32) ||| lo
+    src = regs >>> 4 &&& 0xF
+    imm64 = hi <<< 32 ||| lo
 
     text =
       case src do
@@ -266,7 +268,7 @@ defmodule Refract.Disasm do
          acc
        ) do
     dst = regs &&& 0xF
-    src = (regs >>> 4) &&& 0xF
+    src = regs >>> 4 &&& 0xF
     bytes = <<op::8, regs::8, off::little-signed-16, imm::little-signed-32>>
     text = decode_insn_text(op, dst, src, off, imm, pc)
     entry = %{pc: pc, opcode: op, bytes: bytes, text: text}

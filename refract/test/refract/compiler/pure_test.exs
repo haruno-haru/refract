@@ -9,7 +9,9 @@ defmodule Refract.Compiler.PureTest do
     assert elapsed_us >= 0
 
     # ELF64 header magic, class=64-bit, data=little-endian, type=ET_REL(1), machine=EM_BPF(247)
-    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+             elf
+
     assert :binary.match(elf, "license\0") != :nomatch
     assert :binary.match(elf, ".license\0") == :nomatch
     assert :binary.match(elf, "GPL\0") != :nomatch
@@ -22,7 +24,9 @@ defmodule Refract.Compiler.PureTest do
     assert {:ok, elf, _elapsed_us} =
              Pure.xdp_packet_counter(name: "pure_counter", map_name: "pkt_cnt", max_entries: 4)
 
-    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+             elf
+
     assert :binary.match(elf, ".maps\0") != :nomatch
     assert :binary.match(elf, ".relxdp\0") != :nomatch
     assert :binary.match(elf, "pkt_cnt\0") != :nomatch
@@ -31,9 +35,15 @@ defmodule Refract.Compiler.PureTest do
 
   test "emits lock-free PERCPU_ARRAY XDP counter without BPF_ATOMIC" do
     assert {:ok, elf, _elapsed_us} =
-             Pure.xdp_percpu_packet_counter(name: "pure_pcpu_cnt", map_name: "pcpu_cnt", max_entries: 2)
+             Pure.xdp_percpu_packet_counter(
+               name: "pure_pcpu_cnt",
+               map_name: "pcpu_cnt",
+               max_entries: 2
+             )
 
-    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> = elf
+    assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
+             elf
+
     assert :binary.match(elf, ".maps\0") != :nomatch
     assert :binary.match(elf, ".relxdp\0") != :nomatch
     assert :binary.match(elf, "pcpu_cnt\0") != :nomatch

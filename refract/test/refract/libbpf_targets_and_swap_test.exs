@@ -32,8 +32,12 @@ defmodule Refract.LibbpfTargetsAndSwapTest do
         assert {:ok, _} = Target.resolve(t)
       end
 
-      assert Target.preload_attach_target({:fentry, "do_sys_openat2"}) == {:ok, {0, "do_sys_openat2"}}
-      assert Target.preload_attach_target({:fexit, "tcp_v4_connect"}) == {:ok, {0, "tcp_v4_connect"}}
+      assert Target.preload_attach_target({:fentry, "do_sys_openat2"}) ==
+               {:ok, {0, "do_sys_openat2"}}
+
+      assert Target.preload_attach_target({:fexit, "tcp_v4_connect"}) ==
+               {:ok, {0, "tcp_v4_connect"}}
+
       assert Target.preload_attach_target({:fmod_ret, "bprm_check"}) == {:ok, {0, "bprm_check"}}
       assert Target.preload_attach_target({:lsm, "file_open"}) == {:ok, {0, "file_open"}}
       assert Target.preload_attach_target({:freplace, 9, "target_fn"}) == {:ok, {9, "target_fn"}}
@@ -79,8 +83,13 @@ defmodule Refract.LibbpfTargetsAndSwapTest do
                  Server.resolve_swap_mode(:atomic, lt, {:kprobe, "do_sys_openat2"})
 
         assert hint =~ "swap_strategy: :overlap"
-        assert {:ok, :overlap} = Server.resolve_swap_mode(:overlap, lt, {:kprobe, "do_sys_openat2"})
-        assert {:ok, :replace} = Server.resolve_swap_mode(:replace, lt, {:kprobe, "do_sys_openat2"})
+
+        assert {:ok, :overlap} =
+                 Server.resolve_swap_mode(:overlap, lt, {:kprobe, "do_sys_openat2"})
+
+        assert {:ok, :replace} =
+                 Server.resolve_swap_mode(:replace, lt, {:kprobe, "do_sys_openat2"})
+
         assert {:ok, :overlap} = Server.resolve_swap_mode(:auto, lt, {:kprobe, "do_sys_openat2"})
       end
 
@@ -122,7 +131,19 @@ defmodule Refract.LibbpfTargetsAndSwapTest do
         links: %{}
       }
 
-      for feat <- [:kprobe, :uprobe, :fentry, :fexit, :fmod_ret, :iter, :lsm, :raw_tracepoint, :freplace, :prog_array, :stack_trace] do
+      for feat <- [
+            :kprobe,
+            :uprobe,
+            :fentry,
+            :fexit,
+            :fmod_ret,
+            :iter,
+            :lsm,
+            :raw_tracepoint,
+            :freplace,
+            :prog_array,
+            :stack_trace
+          ] do
         assert :ok = Probe.check_requirement(full_caps, feat)
       end
 
@@ -150,9 +171,13 @@ defmodule Refract.LibbpfTargetsAndSwapTest do
 
       assert {:error, :empty_domain} = BpfMap.encode_lpm_domain_key("")
       assert {:error, :invalid_wildcard_position} = BpfMap.encode_lpm_domain_key("*.")
-      assert {:error, :invalid_wildcard_position} = BpfMap.encode_lpm_domain_key("a.*.example.com")
+
+      assert {:error, :invalid_wildcard_position} =
+               BpfMap.encode_lpm_domain_key("a.*.example.com")
+
       assert {:error, {:domain_too_long, 254, 253}} =
                BpfMap.encode_lpm_domain_key(String.duplicate("a", 254))
+
       assert {:error, :invalid_domain_character} = BpfMap.encode_lpm_domain_key("bad host.com")
     end
   end

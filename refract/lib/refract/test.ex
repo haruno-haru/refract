@@ -122,7 +122,8 @@ defmodule Refract.Test do
   @doc """
   Decodes a raw kernel `BPF_PROG_TEST_RUN` return value according to `hook`.
   """
-  @spec decode_hook_action(Program.hook(), non_neg_integer()) :: atom() | {:raw, non_neg_integer()}
+  @spec decode_hook_action(Program.hook(), non_neg_integer()) ::
+          atom() | {:raw, non_neg_integer()}
   def decode_hook_action(:xdp, retval), do: TestRun.decode_xdp_action(retval)
 
   def decode_hook_action({:tcx, _dir}, 0), do: :pass
@@ -190,7 +191,8 @@ defmodule Refract.Test do
         with :ok <- apply_optional_globals(obj, Keyword.get(opts, :globals)),
              :ok <- load_with_diagnostics(obj, source_map, prog.c_name),
              :ok <- populate_kernel_maps(obj, ir, Keyword.get(opts, :maps, %{})),
-             {:ok, tr} <- TestRun.run(obj, prog.c_name, kernel_packet, extract_test_run_opts(opts)),
+             {:ok, tr} <-
+               TestRun.run(obj, prog.c_name, kernel_packet, extract_test_run_opts(opts)),
              {:ok, updated_maps, rb_drops} <- read_kernel_maps(obj, ir) do
           action = decode_hook_action(prog.hook, tr.retval)
 
@@ -264,7 +266,8 @@ defmodule Refract.Test do
       :ok ->
         :ok
 
-      {:error, {errno, log}} when is_binary(log) and is_map(source_map) and map_size(source_map) > 0 ->
+      {:error, {errno, log}}
+      when is_binary(log) and is_map(source_map) and map_size(source_map) > 0 ->
         {:error, {errno, Diagnostics.format_verifier_error(log, source_map, program: prog_name)}}
 
       {:error, _} = err ->

@@ -416,11 +416,20 @@ defmodule Refract.IR do
 
     {kind, key_size, key_type, default_flags} =
       case type do
-        t when t in [:lpm_ipv4, :lpm_trie, :cidr] -> {:lpm_trie, 8, :lpm_ipv4, @bpf_f_no_prealloc}
-        t when t in [:lpm_domain, :domain, :fqdn] -> {:lpm_trie, 260, {:lpm_bytes, 256}, @bpf_f_no_prealloc}
-        t when t in [:hash, :ipv4_hash] -> {:hash, 4, :u32, 0}
-        t when t in [:lru_hash, :ipv4_lru_hash] -> {:lru_hash, 4, :u32, 0}
-        other -> {other, 4, :u32, 0}
+        t when t in [:lpm_ipv4, :lpm_trie, :cidr] ->
+          {:lpm_trie, 8, :lpm_ipv4, @bpf_f_no_prealloc}
+
+        t when t in [:lpm_domain, :domain, :fqdn] ->
+          {:lpm_trie, 260, {:lpm_bytes, 256}, @bpf_f_no_prealloc}
+
+        t when t in [:hash, :ipv4_hash] ->
+          {:hash, 4, :u32, 0}
+
+        t when t in [:lru_hash, :ipv4_lru_hash] ->
+          {:lru_hash, 4, :u32, 0}
+
+        other ->
+          {other, 4, :u32, 0}
       end
 
     %MapDef{
@@ -1271,7 +1280,9 @@ defmodule Refract.IR do
         errs = validate_default_action(errs, p)
         errs = validate_program_meta(errs, p)
         errs = validate_ops(errs, p, p.ops, maps_by_id, maps_by_name)
-        errs = validate_program_budgets(errs, p, ir, max_stack, max_insns, max_branches, debug_trace)
+
+        errs =
+          validate_program_budgets(errs, p, ir, max_stack, max_insns, max_branches, debug_trace)
 
         {errs, MapSet.put(names, p.name), MapSet.put(cnames, p.c_name)}
       end)

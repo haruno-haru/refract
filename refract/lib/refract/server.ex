@@ -635,7 +635,8 @@ defmodule Refract.Server do
     end
   end
 
-  defp init_multi_hook_object(obj, progs, maps, %{pin_dir: pin_dir} = cfg) when is_binary(pin_dir) do
+  defp init_multi_hook_object(obj, progs, maps, %{pin_dir: pin_dir} = cfg)
+       when is_binary(pin_dir) do
     with :ok <- File.mkdir_p(pin_dir),
          {:ok, resolved_hooks} <- resolve_hooks(cfg.hooks, cfg.ir, progs),
          {:ok, existing_reuse, opened_pmaps, existing_pinned_maps} <-
@@ -1406,13 +1407,16 @@ defmodule Refract.Server do
     base_sm = state.prod_source_map || state.source_map
     base_specs = state.prod_map_specs || state.map_specs
 
-    with {:ok, debug_compiled} <- compile_debug_candidate(state.module, base_ir, sample, ringbuf_kb),
+    with {:ok, debug_compiled} <-
+           compile_debug_candidate(state.module, base_ir, sample, ringbuf_kb),
          {:ok, open_info} <- Native.object_open_mem(debug_compiled.elf, %{}) do
       new_obj = open_info.object
       new_progs = open_info.programs
       new_maps = open_info.maps
       new_internal_maps = extract_internal_maps_set(open_info)
-      reuse_map = build_compatible_reuse_map(state, debug_compiled.ir, new_maps, new_internal_maps)
+
+      reuse_map =
+        build_compatible_reuse_map(state, debug_compiled.ir, new_maps, new_internal_maps)
 
       result =
         with {:ok, enabled_progs} <-
@@ -1555,7 +1559,8 @@ defmodule Refract.Server do
                  nil,
                  state.swap_strategy
                ) do
-          {:ok, enabled_progs, new_prog_name, new_link, new_pin_path, updated_links, link_update_us}
+          {:ok, enabled_progs, new_prog_name, new_link, new_pin_path, updated_links,
+           link_update_us}
         end
 
       case result do
@@ -1630,7 +1635,9 @@ defmodule Refract.Server do
   end
 
   defp resolve_prod_elf(%{prod_elf: elf}) when is_binary(elf), do: {:ok, elf}
-  defp resolve_prod_elf(%{module: mod}) when is_atom(mod) and not is_nil(mod), do: {:ok, mod.__refract__(:elf)}
+
+  defp resolve_prod_elf(%{module: mod}) when is_atom(mod) and not is_nil(mod),
+    do: {:ok, mod.__refract__(:elf)}
 
   defp resolve_prod_elf(%{prod_ir: %IR.Module{} = ir}) do
     with {:ok, compiled} <- Compiler.Pure.compile_ir(ir) do
@@ -1756,7 +1763,8 @@ defmodule Refract.Server do
     prog_hint = requested_prog || first_prog_name(new_progs)
 
     swap_result =
-      with {:ok, preload_targets} <- plan_hot_swap_attach_targets(state, new_progs, cand.ir, requested_prog),
+      with {:ok, preload_targets} <-
+             plan_hot_swap_attach_targets(state, new_progs, cand.ir, requested_prog),
            {:ok, enabled_progs} <-
              prepare_and_load_object(
                new_obj,
@@ -1791,7 +1799,13 @@ defmodule Refract.Server do
 
         updated_pinned_maps =
           if is_binary(state.pin_dir) do
-            case pin_missing_maps(new_obj, new_maps, new_internal_maps, state.pin_dir, state.pinned_maps) do
+            case pin_missing_maps(
+                   new_obj,
+                   new_maps,
+                   new_internal_maps,
+                   state.pin_dir,
+                   state.pinned_maps
+                 ) do
               {:ok, all_pinned, _newly} -> all_pinned
               {:error, _} -> state.pinned_maps
             end
@@ -1804,7 +1818,9 @@ defmodule Refract.Server do
 
         {:ok, new_prog_info} = Telemetry.prog_info(new_obj, new_prog_name)
         link_ids = collect_link_ids(updated_links, new_link)
-        new_map_specs = Keyword.get(opts, :map_specs) || ir_to_map_specs(cand.ir) || state.map_specs
+
+        new_map_specs =
+          Keyword.get(opts, :map_specs) || ir_to_map_specs(cand.ir) || state.map_specs
 
         new_state = %{
           state
@@ -1965,7 +1981,10 @@ defmodule Refract.Server do
       try do
         case Migration.execute(plan, callbacks, exec_opts) do
           {:ok, mig_result} ->
-            [{:swap, new_prog_name, new_link, new_pin_path, updated_links, link_update_us, swap_mode}] =
+            [
+              {:swap, new_prog_name, new_link, new_pin_path, updated_links, link_update_us,
+               swap_mode}
+            ] =
               :ets.lookup(swap_box, :swap)
 
             {next_rb, next_sel_ref, next_drain_ref} =
@@ -2139,7 +2158,10 @@ defmodule Refract.Server do
 
   defp ir_type_to_schema({:bytes, n}, _size) when is_integer(n) and n > 0, do: {:bytes, n}
   defp ir_type_to_schema({:string, n}, _size) when is_integer(n) and n > 0, do: {:string, n}
-  defp ir_type_to_schema({:array, elem, n}, _size) when is_integer(n) and n > 0, do: {:array, elem, n}
+
+  defp ir_type_to_schema({:array, elem, n}, _size) when is_integer(n) and n > 0,
+    do: {:array, elem, n}
+
   defp ir_type_to_schema({:lpm_bytes, n}, _size) when is_integer(n) and n > 0, do: {:bytes, 4 + n}
   defp ir_type_to_schema(_other, 1), do: :u8
   defp ir_type_to_schema(_other, 2), do: :u16
@@ -2191,7 +2213,13 @@ defmodule Refract.Server do
        ),
        do: pm
 
-  defp refresh_pinned_maps_after_migration(state, new_obj, new_maps, new_internal_maps, mig_result) do
+  defp refresh_pinned_maps_after_migration(
+         state,
+         new_obj,
+         new_maps,
+         new_internal_maps,
+         mig_result
+       ) do
     migrated_names = MapSet.new(mig_result.migrated, & &1.name)
 
     kept_pinned =
@@ -2319,7 +2347,11 @@ defmodule Refract.Server do
     end
   end
 
-  defp execute_link_swap(%{mode: :atomic, entry: entry, new_c_name: new_c_name}, _old_obj, new_obj) do
+  defp execute_link_swap(
+         %{mode: :atomic, entry: entry, new_c_name: new_c_name},
+         _old_obj,
+         new_obj
+       ) do
     case Link.update_program(entry.link, new_obj, new_c_name) do
       :ok ->
         updated = %{entry | program_name: new_c_name}
@@ -2330,7 +2362,11 @@ defmodule Refract.Server do
     end
   end
 
-  defp execute_link_swap(%{mode: :overlap, entry: entry, new_c_name: new_c_name}, _old_obj, new_obj) do
+  defp execute_link_swap(
+         %{mode: :overlap, entry: entry, new_c_name: new_c_name},
+         _old_obj,
+         new_obj
+       ) do
     with {:ok, new_link} <- Link.attach(new_obj, new_c_name, entry.attach_spec),
          {:ok, new_pin_path} <- refresh_link_pin(entry.link, new_link, entry.pinned_path) do
       updated = %{entry | link: new_link, program_name: new_c_name, pinned_path: new_pin_path}
@@ -2340,7 +2376,11 @@ defmodule Refract.Server do
     end
   end
 
-  defp execute_link_swap(%{mode: :replace, entry: entry, new_c_name: new_c_name}, old_obj, new_obj) do
+  defp execute_link_swap(
+         %{mode: :replace, entry: entry, new_c_name: new_c_name},
+         old_obj,
+         new_obj
+       ) do
     if entry.link && entry.pinned_path do
       _ = Link.unpin(entry.link, entry.pinned_path)
     end
@@ -2351,7 +2391,13 @@ defmodule Refract.Server do
       {:ok, new_link} ->
         case maybe_pin_link(new_link, entry.pinned_path) do
           {:ok, new_pin_path} ->
-            updated = %{entry | link: new_link, program_name: new_c_name, pinned_path: new_pin_path}
+            updated = %{
+              entry
+              | link: new_link,
+                program_name: new_c_name,
+                pinned_path: new_pin_path
+            }
+
             {:ok, updated, nil, {:replace, entry, new_link, new_pin_path}}
 
           {:error, _} = err ->
@@ -2539,7 +2585,13 @@ defmodule Refract.Server do
     map_name = IR.pid_filter_map_name()
 
     Enum.reduce_while(pids, :ok, fn pid, :ok ->
-      case BpfMap.update(obj, map_name, <<pid::little-unsigned-32>>, <<1::little-unsigned-32>>, :any) do
+      case BpfMap.update(
+             obj,
+             map_name,
+             <<pid::little-unsigned-32>>,
+             <<1::little-unsigned-32>>,
+             :any
+           ) do
         :ok -> {:cont, :ok}
         {:error, _} = err -> {:halt, err}
       end
@@ -2590,7 +2642,8 @@ defmodule Refract.Server do
 
   defp attach_multi_hooks(obj, resolved_hooks, _pin_dir) do
     res =
-      Enum.reduce_while(resolved_hooks, {:ok, []}, fn {hook_name, c_name, attach_spec}, {:ok, acc} ->
+      Enum.reduce_while(resolved_hooks, {:ok, []}, fn {hook_name, c_name, attach_spec},
+                                                      {:ok, acc} ->
         case Link.attach(obj, c_name, attach_spec) do
           {:ok, link} ->
             entry = %{
@@ -2663,7 +2716,7 @@ defmodule Refract.Server do
 
           {:error, _} = err ->
             Enum.each(acc, fn {_h, e, was_adopted} ->
-              if not was_adopted and e.link && e.pinned_path do
+              if (not was_adopted and e.link) && e.pinned_path do
                 _ = Link.unpin(e.link, e.pinned_path)
               end
 
@@ -2846,7 +2899,8 @@ defmodule Refract.Server do
 
   defp maybe_put_bpf_token(open_opts, nil), do: open_opts
 
-  defp maybe_put_bpf_token(open_opts, token_path) when is_map(open_opts) and is_binary(token_path) do
+  defp maybe_put_bpf_token(open_opts, token_path)
+       when is_map(open_opts) and is_binary(token_path) do
     Map.put(open_opts, :bpf_token_path, token_path)
   end
 
@@ -3282,7 +3336,10 @@ defmodule Refract.Server do
   end
 
   defp link_pin_path(pin_dir), do: Path.join(pin_dir, "link")
-  defp multi_link_pin_path(pin_dir, hook_name), do: Path.join(pin_dir, "link_" <> to_string(hook_name))
+
+  defp multi_link_pin_path(pin_dir, hook_name),
+    do: Path.join(pin_dir, "link_" <> to_string(hook_name))
+
   defp map_pin_path(pin_dir, mname), do: Path.join(pin_dir, "map_" <> mname)
 
   defp maybe_pin_link(nil, _path), do: {:ok, nil}
@@ -3321,7 +3378,8 @@ defmodule Refract.Server do
   defp pin_missing_maps(obj, maps, internal_maps, pin_dir, existing_pinned_maps) do
     maps
     |> Enum.reject(&internal_map?(&1, internal_maps))
-    |> Enum.reduce_while({:ok, existing_pinned_maps, []}, fn mname, {:ok, pinned_acc, newly_acc} ->
+    |> Enum.reduce_while({:ok, existing_pinned_maps, []}, fn mname,
+                                                             {:ok, pinned_acc, newly_acc} ->
       if Map.has_key?(pinned_acc, mname) do
         {:cont, {:ok, pinned_acc, newly_acc}}
       else

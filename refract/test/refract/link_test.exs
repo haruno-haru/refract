@@ -105,7 +105,10 @@ defmodule Refract.LinkTest do
     assert {:ok, {:last, nil}} = Link.normalize_tcx_opts([])
     assert {:ok, {:first, nil}} = Link.normalize_tcx_opts(position: :first)
     assert {:ok, {:last, nil}} = Link.normalize_tcx_opts(position: :last)
-    assert {:ok, {:before, ^anchor_ref}} = Link.normalize_tcx_opts(position: {:before, anchor_ref})
+
+    assert {:ok, {:before, ^anchor_ref}} =
+             Link.normalize_tcx_opts(position: {:before, anchor_ref})
+
     assert {:ok, {:after, ^anchor_ref}} = Link.normalize_tcx_opts(position: {:after, anchor_ref})
     assert {:ok, {:before, 42}} = Link.normalize_tcx_opts(position: {:before, 42})
     assert {:ok, {:after, 99}} = Link.normalize_tcx_opts(position: {:after, 99})

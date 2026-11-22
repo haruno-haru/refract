@@ -110,11 +110,18 @@ defmodule Refract.DslAndIrTest do
 
     assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _::binary>> = elf
     assert length(programs) == 3
-    assert Enum.map(programs, & &1.section) == ["xdp", "tcx/egress", "tracepoint/syscalls/sys_enter_openat"]
+
+    assert Enum.map(programs, & &1.section) == [
+             "xdp",
+             "tcx/egress",
+             "tracepoint/syscalls/sys_enter_openat"
+           ]
 
     # Hidden RingBuf drop counter is auto-injected as PERCPU_ARRAY (4B key, 8B val, 1 entry)
     drop_map = Enum.find(maps, &(&1.name == "__refract_rb_drops_alerts"))
-    assert %MapDef{kind: :percpu_array, key_size: 4, value_size: 8, max_entries: 1, hidden: true} = drop_map
+
+    assert %MapDef{kind: :percpu_array, key_size: 4, value_size: 8, max_entries: 1, hidden: true} =
+             drop_map
 
     # LPM_TRIE map carries BPF_F_NO_PREALLOC (map_flags: 1) and 8B key
     lpm_map = Enum.find(maps, &(&1.name == "bad_ips"))
@@ -164,14 +171,22 @@ defmodule Refract.DslAndIrTest do
     tcx_code = Enum.at(extracted, 1).code
     assert :binary.match(tcx_code, <<0x61, 0x67, 76::little-16, 0::little-32>>) != :nomatch
     assert :binary.match(tcx_code, <<0x61, 0x68, 80::little-16, 0::little-32>>) != :nomatch
-    assert :binary.match(tcx_code, <<0xB4, 0x00, 0::little-16, 0::little-32, 0x95, 0::56>>) != :nomatch
-    assert :binary.match(tcx_code, <<0xB4, 0x00, 0::little-16, 2::little-32, 0x95, 0::56>>) != :nomatch
+
+    assert :binary.match(tcx_code, <<0xB4, 0x00, 0::little-16, 0::little-32, 0x95, 0::56>>) !=
+             :nomatch
+
+    assert :binary.match(tcx_code, <<0xB4, 0x00, 0::little-16, 2::little-32, 0x95, 0::56>>) !=
+             :nomatch
 
     # Source map records file + line + plug for every program
     assert Map.has_key?(source_map, "xdp_ingress")
     assert Map.has_key?(source_map, "tcx_egress")
     assert Map.has_key?(source_map, "tp_openat")
-    assert Enum.any?(Map.values(source_map["xdp_ingress"]), &(&1.plug == Refract.Plugs.DropUDP and is_integer(&1.line)))
+
+    assert Enum.any?(
+             Map.values(source_map["xdp_ingress"]),
+             &(&1.plug == Refract.Plugs.DropUDP and is_integer(&1.line))
+           )
 
     # inspect_ir/1 produces structured introspection output
     summary = Refract.inspect_ir(EdgeGateway)
@@ -291,7 +306,10 @@ defmodule Refract.DslAndIrTest do
     }
 
     assert {:error, [{:stack_limit_exceeded, :p, 520, 512}]} = IR.validate(overflow_ir)
-    assert_raise ArgumentError, ~r/exceeding the 512-byte eBPF limit/, fn -> IR.validate!(overflow_ir) end
+
+    assert_raise ArgumentError, ~r/exceeding the 512-byte eBPF limit/, fn ->
+      IR.validate!(overflow_ir)
+    end
 
     # Branch & instruction budgets
     assert {:error, errs} = IR.validate(ok_ir, max_instructions: 5, max_branches: 0)
@@ -311,8 +329,19 @@ defmodule Refract.DslAndIrTest do
           name: :ingress,
           hook: :xdp,
           ops: [
-            %Op{op: :match_l4_port, args: %{proto: :udp, direction: :dport, ports: [0, 70_000], action: :drop}},
-            %Op{op: :blocklist_lookup, args: %{map: :bl, field: :src, action: :drop, validate_cidrs: ["10.0.0.0/33", "999.1.1.1/8"]}},
+            %Op{
+              op: :match_l4_port,
+              args: %{proto: :udp, direction: :dport, ports: [0, 70_000], action: :drop}
+            },
+            %Op{
+              op: :blocklist_lookup,
+              args: %{
+                map: :bl,
+                field: :src,
+                action: :drop,
+                validate_cidrs: ["10.0.0.0/33", "999.1.1.1/8"]
+              }
+            },
             %Op{op: :count_packets, args: %{map: :tiny_cnt, slot: 0, bytes: true, byte_slot: 1}},
             %Op{op: :count_packets, args: %{map: :alerts, slot: 0}},
             %Op{op: :emit_ringbuf, args: %{stream: :missing_stream, every: 0}}
@@ -327,7 +356,9 @@ defmodule Refract.DslAndIrTest do
     assert {:invalid_cidr, :ingress, "10.0.0.0/33"} in bad_errs
     assert {:invalid_cidr, :ingress, "999.1.1.1/8"} in bad_errs
     assert {:counter_slot_out_of_bounds, :ingress, :tiny_cnt, 1, 1} in bad_errs
+
     assert {:incompatible_map_kind, :ingress, :alerts, :ringbuf, [:percpu_array, :array]} in bad_errs
+
     assert {:unknown_map, :ingress, :missing_stream} in bad_errs
     assert {:invalid_sample_every, :ingress, 0} in bad_errs
 
@@ -335,7 +366,14 @@ defmodule Refract.DslAndIrTest do
     bad_maps_ir = %IR.Module{
       module: BadMaps,
       maps: [
-        %MapDef{id: :rb, name: "rb", kind: :ringbuf, key_size: 0, value_size: 0, max_entries: 6000}
+        %MapDef{
+          id: :rb,
+          name: "rb",
+          kind: :ringbuf,
+          key_size: 0,
+          value_size: 0,
+          max_entries: 6000
+        }
       ],
       programs: [
         %Program{
@@ -363,7 +401,10 @@ defmodule Refract.DslAndIrTest do
              ])
 
     assert <<0x7F, "ELF", _::binary>> = dyn.elf
-    assert dyn.elapsed_us < 2_000, "expected runtime compile_pipeline < 2 ms, got #{dyn.elapsed_us} us"
+
+    assert dyn.elapsed_us < 2_000,
+           "expected runtime compile_pipeline < 2 ms, got #{dyn.elapsed_us} us"
+
     assert Map.has_key?(dyn.source_map, "xdp_pipeline")
     assert Enum.any?(dyn.ir.maps, &(&1.name == "__refract_rb_drops_alerts"))
   end
@@ -379,8 +420,8 @@ defmodule Refract.DslAndIrTest do
         off = shoff + i * shent
 
         <<name_off::little-32, type::little-32, flags::little-64, _addr::little-64,
-          sec_off::little-64, size::little-64, link::little-32, info::little-32,
-          align::little-64, entsize::little-64>> = binary_part(elf, off, 64)
+          sec_off::little-64, size::little-64, link::little-32, info::little-32, align::little-64,
+          entsize::little-64>> = binary_part(elf, off, 64)
 
         %{
           idx: i,

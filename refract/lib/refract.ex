@@ -146,10 +146,17 @@ defmodule Refract do
       end)
       |> then(fn m ->
         case Keyword.get(opts, :pids) do
-          nil -> m
-          single when is_integer(single) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, [single])
-          list when is_list(list) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, list)
-          other -> Map.put(m, :pids, other)
+          nil ->
+            m
+
+          single when is_integer(single) ->
+            m |> Map.put(:filter_pids, true) |> Map.put(:pids, [single])
+
+          list when is_list(list) ->
+            m |> Map.put(:filter_pids, true) |> Map.put(:pids, list)
+
+          other ->
+            Map.put(m, :pids, other)
         end
       end)
 
@@ -676,7 +683,7 @@ defmodule Refract do
         end
 
       rb =
-        case Map.get(args, :emit) || (if op == :emit_ringbuf, do: Map.get(args, :stream)) do
+        case Map.get(args, :emit) || if(op == :emit_ringbuf, do: Map.get(args, :stream)) do
           id when is_atom(id) and not is_nil(id) -> [IR.stream_map(id)]
           _ -> []
         end

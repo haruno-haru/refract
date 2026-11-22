@@ -91,7 +91,11 @@ defmodule Refract.TLSSNITest do
       }
 
       assert {:error, errors} = IR.validate(bad_xdp)
-      assert Enum.any?(errors, &match?({:unsupported_hook_for_op, :ingress, :tls_sni, :xdp, _}, &1))
+
+      assert Enum.any?(
+               errors,
+               &match?({:unsupported_hook_for_op, :ingress, :tls_sni, :xdp, _}, &1)
+             )
     end
   end
 
@@ -101,9 +105,14 @@ defmodule Refract.TLSSNITest do
 
       # Exact match
       res1 =
-        Sim.run(EgressBlocklistPolicy, :egress, Packet.tls_client_hello(sni: "evil.example.com"), %{
-          maps: %{blocked_domains: rules}
-        })
+        Sim.run(
+          EgressBlocklistPolicy,
+          :egress,
+          Packet.tls_client_hello(sni: "evil.example.com"),
+          %{
+            maps: %{blocked_domains: rules}
+          }
+        )
 
       assert res1.action == :drop
       assert res1.maps.sni_blocked[0] == 1
@@ -158,10 +167,43 @@ defmodule Refract.TLSSNITest do
 
     test "caches 5-tuple verdicts in LRU_HASH and resets cache on TCP SYN" do
       rules = ["evil.example.com"]
-      hello = Packet.tls_client_hello(sni: "evil.example.com", src: "192.0.2.10", dst: "198.51.100.20", sport: 40_000, dport: 443)
-      data_pkt = Packet.tcp(src: "192.0.2.10", dst: "198.51.100.20", sport: 40_000, dport: 443, flags: 0x18, payload: "opaque-tls-app-data")
-      syn_pkt = Packet.tcp(src: "192.0.2.10", dst: "198.51.100.20", sport: 40_000, dport: 443, flags: 0x02)
-      good_hello = Packet.tls_client_hello(sni: "api.github.com", src: "192.0.2.10", dst: "198.51.100.20", sport: 40_000, dport: 443)
+
+      hello =
+        Packet.tls_client_hello(
+          sni: "evil.example.com",
+          src: "192.0.2.10",
+          dst: "198.51.100.20",
+          sport: 40_000,
+          dport: 443
+        )
+
+      data_pkt =
+        Packet.tcp(
+          src: "192.0.2.10",
+          dst: "198.51.100.20",
+          sport: 40_000,
+          dport: 443,
+          flags: 0x18,
+          payload: "opaque-tls-app-data"
+        )
+
+      syn_pkt =
+        Packet.tcp(
+          src: "192.0.2.10",
+          dst: "198.51.100.20",
+          sport: 40_000,
+          dport: 443,
+          flags: 0x02
+        )
+
+      good_hello =
+        Packet.tls_client_hello(
+          sni: "api.github.com",
+          src: "192.0.2.10",
+          dst: "198.51.100.20",
+          sport: 40_000,
+          dport: 443
+        )
 
       # 1. Blocked ClientHello caches verdict=2
       s1 = Sim.run(EgressBlocklistPolicy, :egress, hello, %{maps: %{blocked_domains: rules}})
@@ -186,17 +228,27 @@ defmodule Refract.TLSSNITest do
 
       # Allowlist match passes
       r_ok =
-        Sim.run(StrictAllowlistPolicy, :egress, Packet.tls_client_hello(sni: "sub.trusted.internal"), %{
-          maps: %{allowed_domains: allowed}
-        })
+        Sim.run(
+          StrictAllowlistPolicy,
+          :egress,
+          Packet.tls_client_hello(sni: "sub.trusted.internal"),
+          %{
+            maps: %{allowed_domains: allowed}
+          }
+        )
 
       assert r_ok.action == :pass
 
       # Allowlist miss drops
       r_miss =
-        Sim.run(StrictAllowlistPolicy, :egress, Packet.tls_client_hello(sni: "unknown.example.net"), %{
-          maps: %{allowed_domains: allowed}
-        })
+        Sim.run(
+          StrictAllowlistPolicy,
+          :egress,
+          Packet.tls_client_hello(sni: "unknown.example.net"),
+          %{
+            maps: %{allowed_domains: allowed}
+          }
+        )
 
       assert r_miss.action == :drop
 
@@ -215,7 +267,10 @@ defmodule Refract.TLSSNITest do
 
       # Split ClientHello dropped when split_action: :drop
       split_pkt = Packet.tls_client_hello(sni: "api.github.com", split_before_sni: true)
-      r_split = Sim.run(StrictAllowlistPolicy, :egress, split_pkt, %{maps: %{allowed_domains: allowed}})
+
+      r_split =
+        Sim.run(StrictAllowlistPolicy, :egress, split_pkt, %{maps: %{allowed_domains: allowed}})
+
       assert r_split.action == :drop
 
       # Split ClientHello emits RingBuf alert and passes when split_action: :alert on cgroup_skb
@@ -239,7 +294,10 @@ defmodule Refract.TLSSNITest do
     end
 
     test "Refract.Test.run! executes TLSSNI cleanly in :sim mode (and :both on Linux)" do
-      mode = if :os.type() == {:unix, :linux} and System.get_env("REFRACT_VERIFY_KERNEL") == "1", do: :both, else: :sim
+      mode =
+        if :os.type() == {:unix, :linux} and System.get_env("REFRACT_VERIFY_KERNEL") == "1",
+          do: :both,
+          else: :sim
 
       res =
         BpfTest.run!(

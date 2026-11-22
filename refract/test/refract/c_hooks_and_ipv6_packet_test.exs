@@ -46,33 +46,37 @@ defmodule Refract.CHooksAndIPv6PacketTest do
     end
 
     test "rejects :inline_c, c_preamble, and global inside use Refract" do
-      assert_raise CompileError, ~r/requires :refract_c; switch 'use Refract' to 'use RefractC'/, fn ->
-        Code.compile_string("""
-        defmodule Refract.PureRejectGlobal do
-          use Refract
+      assert_raise CompileError,
+                   ~r/requires :refract_c; switch 'use Refract' to 'use RefractC'/,
+                   fn ->
+                     Code.compile_string("""
+                     defmodule Refract.PureRejectGlobal do
+                       use Refract
 
-          global :target_port, :u32, default: 443
+                       global :target_port, :u32, default: 443
 
-          xdp :ingress do
-            default :pass
-          end
-        end
-        """)
-      end
+                       xdp :ingress do
+                         default :pass
+                       end
+                     end
+                     """)
+                   end
 
-      assert_raise CompileError, ~r/requires :refract_c; switch 'use Refract' to 'use RefractC'/, fn ->
-        Code.compile_string("""
-        defmodule Refract.PureRejectPreamble do
-          use Refract
+      assert_raise CompileError,
+                   ~r/requires :refract_c; switch 'use Refract' to 'use RefractC'/,
+                   fn ->
+                     Code.compile_string("""
+                     defmodule Refract.PureRejectPreamble do
+                       use Refract
 
-          c_preamble "static int helper(void) { return 0; }"
+                       c_preamble "static int helper(void) { return 0; }"
 
-          xdp :ingress do
-            default :pass
-          end
-        end
-        """)
-      end
+                       xdp :ingress do
+                         default :pass
+                       end
+                     end
+                     """)
+                   end
 
       ir_inline = %IR.Module{
         programs: [
@@ -144,7 +148,10 @@ defmodule Refract.CHooksAndIPv6PacketTest do
   describe "Refract.Plug struct expansion and Globals IPv6/MAC encoding" do
     test "expands structs exporting expand_plug/3 and rejects unsupported structs" do
       {maps, [op]} =
-        BpfPlug.expand(%TestExpandableStruct{code: "return REFRACT_CONT;"}, [], file: "a.ex", line: 9)
+        BpfPlug.expand(%TestExpandableStruct{code: "return REFRACT_CONT;"}, [],
+          file: "a.ex",
+          line: 9
+        )
 
       assert maps == []
       assert op.op == :inline_c

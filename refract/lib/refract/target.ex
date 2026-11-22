@@ -175,7 +175,8 @@ defmodule Refract.Target do
           {:ok, {kind, bin_path, sym_or_off}}
         end
 
-      {kind, bin_path, sym_or_off, up_opts} when kind in [:uprobe, :uretprobe] and is_list(up_opts) ->
+      {kind, bin_path, sym_or_off, up_opts}
+      when kind in [:uprobe, :uretprobe] and is_list(up_opts) ->
         with :ok <- validate_non_empty_cstr(bin_path, {:invalid_uprobe_binary, bin_path}),
              :ok <- validate_uprobe_sym_or_off(sym_or_off),
              :ok <- validate_keyword_opts(up_opts, :invalid_uprobe_options),
@@ -347,7 +348,8 @@ defmodule Refract.Target do
       {:ok, {0, "tcp_v4_connect"}} = Refract.Target.preload_attach_target({:fentry, "tcp_v4_connect"})
       :none = Refract.Target.preload_attach_target({:kprobe, "do_sys_openat2"})
   """
-  @spec preload_attach_target(term()) :: {:ok, {non_neg_integer(), String.t()}} | :none | {:error, term()}
+  @spec preload_attach_target(term()) ::
+          {:ok, {non_neg_integer(), String.t()}} | :none | {:error, term()}
   def preload_attach_target({kind, fn_name})
       when kind in [:fentry, :fexit, :fmod_ret, :lsm] and is_binary(fn_name) do
     {:ok, {0, fn_name}}
@@ -600,10 +602,14 @@ defmodule Refract.Target do
   defp validate_uprobe_pid_opt(other), do: {:error, {:invalid_uprobe_pid, other}}
 
   defp validate_freplace_target_ref(fd) when is_integer(fd) and fd > 0, do: :ok
-  defp validate_freplace_target_ref({obj, prog}) when is_reference(obj) and is_binary(prog), do: :ok
+
+  defp validate_freplace_target_ref({obj, prog}) when is_reference(obj) and is_binary(prog),
+    do: :ok
+
   defp validate_freplace_target_ref({srv, prog})
        when (is_pid(srv) or is_atom(srv)) and (is_atom(prog) or is_binary(prog)),
        do: :ok
+
   defp validate_freplace_target_ref(srv) when is_pid(srv), do: :ok
   defp validate_freplace_target_ref(other), do: {:error, {:invalid_freplace_target, other}}
 
@@ -615,7 +621,8 @@ defmodule Refract.Target do
   end
 
   defp resolve_freplace_prog_fd({server, prog_or_hook})
-       when (is_pid(server) or is_atom(server)) and (is_atom(prog_or_hook) or is_binary(prog_or_hook)) do
+       when (is_pid(server) or is_atom(server)) and
+              (is_atom(prog_or_hook) or is_binary(prog_or_hook)) do
     Refract.Server.prog_fd(server, prog_or_hook)
   end
 

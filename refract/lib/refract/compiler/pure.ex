@@ -211,7 +211,8 @@ defmodule Refract.Compiler.Pure do
           IR.normalize(ir_module)
         end
 
-      with {:ok, valid_ir} <- IR.validate(prepared_ir, Keyword.put(opts, :debug_trace, debug_trace)) do
+      with {:ok, valid_ir} <-
+             IR.validate(prepared_ir, Keyword.put(opts, :debug_trace, debug_trace)) do
         map_specs = Enum.map(valid_ir.maps, &ir_map_to_spec/1)
         maps_by_id = Map.new(valid_ir.maps, &{&1.id, &1})
         maps_by_name = Map.new(valid_ir.maps, &{&1.name, &1})
@@ -384,7 +385,9 @@ defmodule Refract.Compiler.Pure do
   end
 
   defp lower_prologue(%{prog: %Program{hook: {:tracepoint, _}} = prog, ctx: ctx} = st) do
-    src_tag = {:src, %{plug: nil, plug_id: 0, op: :prologue, file: nil, line: nil, desc: "tracepoint prologue"}}
+    src_tag =
+      {:src,
+       %{plug: nil, plug_id: 0, op: :prologue, file: nil, line: nil, desc: "tracepoint prologue"}}
 
     {pid_filter_insns, st} =
       if IR.pid_filter_enabled?(prog) do
@@ -488,8 +491,10 @@ defmodule Refract.Compiler.Pure do
 
   defp lower_fused_parser(%{hdrs: %{max_level: :none}} = st), do: {[], st}
 
-  defp lower_fused_parser(%{prog: %Program{hook: {:cgroup_skb, _}}, hdrs: %{max_level: :eth}} = st),
-    do: {[], st}
+  defp lower_fused_parser(
+         %{prog: %Program{hook: {:cgroup_skb, _}}, hdrs: %{max_level: :eth}} = st
+       ),
+       do: {[], st}
 
   defp lower_fused_parser(%{hdrs: %{max_level: :eth}} = st) do
     {done_lbl, st} = fresh_label(st, :parse_done)
@@ -749,7 +754,10 @@ defmodule Refract.Compiler.Pure do
 
   defp lower_op(%Op{op: :match_l4_port, args: args} = op, st) do
     proto_num = if args.proto == :udp, do: 17, else: 6
-    port_slot = if Map.get(args, :direction, :dport) == :sport, do: @slot_l4_sport, else: @slot_l4_dport
+
+    port_slot =
+      if Map.get(args, :direction, :dport) == :sport, do: @slot_l4_sport, else: @slot_l4_dport
+
     ports = args.ports
     action = Map.get(args, :action, :drop)
 
@@ -1418,7 +1426,18 @@ defmodule Refract.Compiler.Pure do
       {[], st}
     else
       action = prog.default_action
-      src = {:src, %{plug: nil, plug_id: 0, op: :default_return, file: nil, line: nil, desc: "default #{action}"}}
+
+      src =
+        {:src,
+         %{
+           plug: nil,
+           plug_id: 0,
+           op: :default_return,
+           file: nil,
+           line: nil,
+           desc: "default #{action}"
+         }}
+
       {dbg, st} = maybe_emit_debug_trace(%Op{op: :return, plug_id: 0}, action, st)
       {[src] ++ dbg ++ emit_return(prog.hook, action), st}
     end
@@ -1645,7 +1664,7 @@ defmodule Refract.Compiler.Pure do
   defp ctx_offsets({:cgroup_skb, _}), do: {@skb_data_off, @skb_data_end_off}
 
   defp htons(val) when is_integer(val) do
-    ((val &&& 0xFF) <<< 8) ||| ((val >>> 8) &&& 0xFF)
+    (val &&& 0xFF) <<< 8 ||| (val >>> 8 &&& 0xFF)
   end
 
   defp fetch_map!(%{ctx: %{maps_by_id: bi, maps_by_name: bn}}, ref) when is_atom(ref) do
@@ -1988,14 +2007,15 @@ defmodule Refract.Compiler.Pure do
   end
 
   defp insn8(opcode, dst, src, off, imm) do
-    regs = ((src &&& 0xF) <<< 4) ||| (dst &&& 0xF)
+    regs = (src &&& 0xF) <<< 4 ||| (dst &&& 0xF)
     <<opcode::8, regs::8, off::little-signed-16, imm::little-signed-32>>
   end
 
   defp encode_ld_imm64(dst, src, imm64) do
     lo = imm64 &&& 0xFFFF_FFFF
     hi = imm64 >>> 32 &&& 0xFFFF_FFFF
-    regs = ((src &&& 0xF) <<< 4) ||| (dst &&& 0xF)
+    regs = (src &&& 0xF) <<< 4 ||| (dst &&& 0xF)
+
     <<0x18::8, regs::8, 0::little-16, lo::little-unsigned-32, 0::8, 0::8, 0::little-16,
       hi::little-unsigned-32>>
   end
@@ -2145,7 +2165,10 @@ defmodule Refract.Compiler.Pure do
         var_entries = Enum.reverse(var_entries)
         {st, maps_sec_off} = btf_str(st, ".maps")
         secinfos = Enum.map(var_entries, fn e -> {e.var_id, e.offset, e.size} end)
-        {_id_maps_sec, types, next_id} = btf_add_datasec(types, next_id, maps_sec_off, offset, secinfos)
+
+        {_id_maps_sec, types, next_id} =
+          btf_add_datasec(types, next_id, maps_sec_off, offset, secinfos)
+
         {st, types, next_id, var_entries}
       end
 
@@ -2174,9 +2197,9 @@ defmodule Refract.Compiler.Pure do
     func_info_len = byte_size(func_info_body)
 
     btf_ext_bin =
-      <<@btf_magic::little-16, 1::8, 0::8, 32::little-32, 0::little-32,
-        func_info_len::little-32, func_info_len::little-32, 0::little-32,
-        func_info_len::little-32, 0::little-32>> <> func_info_body
+      <<@btf_magic::little-16, 1::8, 0::8, 32::little-32, 0::little-32, func_info_len::little-32,
+        func_info_len::little-32, 0::little-32, func_info_len::little-32, 0::little-32>> <>
+        func_info_body
 
     {header <> types_bin <> str_bin, btf_ext_bin, map_layout}
   end
@@ -2228,7 +2251,9 @@ defmodule Refract.Compiler.Pure do
 
     {st, types, nid, members} =
       if is_integer(map_flags) and map_flags > 0 do
-        {id_flags_arr, types, nid} = btf_add_array(types, nid, base_types.u32, id_arr_sz, map_flags)
+        {id_flags_arr, types, nid} =
+          btf_add_array(types, nid, base_types.u32, id_arr_sz, map_flags)
+
         {id_flags_ptr, types, nid} = btf_add_ptr(types, nid, id_flags_arr)
         {st, flags_field_off} = btf_str(st, "map_flags")
         bit_off = length(members) * 64
@@ -2240,7 +2265,10 @@ defmodule Refract.Compiler.Pure do
     struct_sz = length(members) * 8
     {id_struct, types, nid} = btf_add_struct(types, nid, 0, struct_sz, members)
     {st, map_name_off} = btf_str(st, m.name)
-    {id_var, types, nid} = btf_add_var(types, nid, map_name_off, id_struct, @btf_var_global_allocated)
+
+    {id_var, types, nid} =
+      btf_add_var(types, nid, map_name_off, id_struct, @btf_var_global_allocated)
+
     {st, types, nid, id_var, struct_sz}
   end
 
@@ -2252,7 +2280,10 @@ defmodule Refract.Compiler.Pure do
     {st, d_off} = btf_str(st, "data")
 
     {id_struct, types, nid} =
-      btf_add_struct(types, nid, s_off, 4 + n, [{p_off, base_types.u32, 0}, {d_off, id_data_arr, 32}])
+      btf_add_struct(types, nid, s_off, 4 + n, [
+        {p_off, base_types.u32, 0},
+        {d_off, id_data_arr, 32}
+      ])
 
     {id_struct, st, types, nid}
   end
@@ -2279,11 +2310,11 @@ defmodule Refract.Compiler.Pure do
   end
 
   defp btf_info(kind, vlen, kflag \\ 0) do
-    (kflag <<< 31) ||| ((kind &&& 0x1F) <<< 24) ||| (vlen &&& 0xFFFF)
+    kflag <<< 31 ||| (kind &&& 0x1F) <<< 24 ||| (vlen &&& 0xFFFF)
   end
 
   defp btf_add_int(types, nid, name_off, size, encoding, bits) do
-    int_data = ((encoding &&& 0xF) <<< 24) ||| (bits &&& 0xFF)
+    int_data = (encoding &&& 0xF) <<< 24 ||| (bits &&& 0xFF)
 
     rec =
       <<name_off::little-32, btf_info(@btf_kind_int, 0)::little-32, size::little-32,
@@ -2299,14 +2330,16 @@ defmodule Refract.Compiler.Pure do
 
   defp btf_add_array(types, nid, elem_type, index_type, nelems) do
     rec =
-      <<0::little-32, btf_info(@btf_kind_array, 0)::little-32, 0::little-32,
-        elem_type::little-32, index_type::little-32, nelems::little-32>>
+      <<0::little-32, btf_info(@btf_kind_array, 0)::little-32, 0::little-32, elem_type::little-32,
+        index_type::little-32, nelems::little-32>>
 
     {nid, [rec | types], nid + 1}
   end
 
   defp btf_add_struct(types, nid, name_off, size, members) do
-    hdr = <<name_off::little-32, btf_info(@btf_kind_struct, length(members))::little-32, size::little-32>>
+    hdr =
+      <<name_off::little-32, btf_info(@btf_kind_struct, length(members))::little-32,
+        size::little-32>>
 
     body =
       Enum.map(members, fn {moff, mtype, bit_off} ->
@@ -2317,7 +2350,9 @@ defmodule Refract.Compiler.Pure do
   end
 
   defp btf_add_func_proto(types, nid, ret_type, params) do
-    hdr = <<0::little-32, btf_info(@btf_kind_func_proto, length(params))::little-32, ret_type::little-32>>
+    hdr =
+      <<0::little-32, btf_info(@btf_kind_func_proto, length(params))::little-32,
+        ret_type::little-32>>
 
     body =
       Enum.map(params, fn {poff, ptype} ->
@@ -2328,7 +2363,9 @@ defmodule Refract.Compiler.Pure do
   end
 
   defp btf_add_func(types, nid, name_off, proto_id, linkage) do
-    rec = <<name_off::little-32, btf_info(@btf_kind_func, linkage)::little-32, proto_id::little-32>>
+    rec =
+      <<name_off::little-32, btf_info(@btf_kind_func, linkage)::little-32, proto_id::little-32>>
+
     {nid, [rec | types], nid + 1}
   end
 
@@ -2426,12 +2463,21 @@ defmodule Refract.Compiler.Pure do
     prog_syms = Enum.reverse(prog_syms)
 
     {str, lic_sym_off} = btf_str(str, "_license")
-    lic_sym = elf64_sym(lic_sym_off, sym_info(@stb_global, @stt_object), lic_idx, 0, byte_size(license_bin))
+
+    lic_sym =
+      elf64_sym(
+        lic_sym_off,
+        sym_info(@stb_global, @stt_object),
+        lic_idx,
+        0,
+        byte_size(license_bin)
+      )
 
     first_map_sym_idx = 1 + length(prog_syms) + 1
 
     {str, map_syms, map_sym_indices} =
-      Enum.reduce(map_layout, {str, [], %{}, first_map_sym_idx}, fn e, {st, syms, idx_map, sym_i} ->
+      Enum.reduce(map_layout, {str, [], %{}, first_map_sym_idx}, fn e,
+                                                                    {st, syms, idx_map, sym_i} ->
         {st, off} = btf_str(st, e.name)
         sym = elf64_sym(off, sym_info(@stb_global, @stt_object), maps_idx, e.offset, e.size)
         {st, [sym | syms], Map.put(idx_map, e.name, sym_i), sym_i + 1}
@@ -2468,7 +2514,7 @@ defmodule Refract.Compiler.Pure do
           sec.relocs
           |> Enum.map(fn %{offset: off, map_name: mname} ->
             sym_i = Map.fetch!(map_sym_indices, mname)
-            r_info = (sym_i <<< 32) ||| @r_bpf_64_64
+            r_info = sym_i <<< 32 ||| @r_bpf_64_64
             <<off::little-64, r_info::little-64>>
           end)
           |> IO.iodata_to_binary()
@@ -2590,7 +2636,17 @@ defmodule Refract.Compiler.Pure do
         sz = byte_size(s.data)
 
         shdr =
-          elf64_shdr(name_off, s.type, s.flags, aligned_off, sz, s.link, s.info, s.align, s.entsize)
+          elf64_shdr(
+            name_off,
+            s.type,
+            s.flags,
+            aligned_off,
+            sz,
+            s.link,
+            s.info,
+            s.align,
+            s.entsize
+          )
 
         {[s.data, pad | chunks], [shdr | hdrs], aligned_off + sz}
       end)
@@ -2645,7 +2701,7 @@ defmodule Refract.Compiler.Pure do
     end)
   end
 
-  defp sym_info(bind, type), do: ((bind &&& 0xF) <<< 4) ||| (type &&& 0xF)
+  defp sym_info(bind, type), do: (bind &&& 0xF) <<< 4 ||| (type &&& 0xF)
 
   defp elf64_sym(name_off, info, shndx, value, size) do
     <<name_off::little-32, info::8, 0::8, shndx::little-16, value::little-64, size::little-64>>

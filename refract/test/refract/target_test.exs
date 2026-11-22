@@ -16,6 +16,7 @@ defmodule Refract.TargetTest do
 
       assert {:ok, "/system.slice/demo.service"} = Target.parse_proc_cgroup(hybrid)
       assert {:ok, "/"} = Target.parse_proc_cgroup("0::/\r\n")
+
       assert {:ok, "/system.slice/foo:bar.service"} =
                Target.parse_proc_cgroup("0::/system.slice/foo:bar.service\n")
     end
@@ -63,10 +64,13 @@ defmodule Refract.TargetTest do
 
       assert {:error, {:invalid_interface, ""}} = Target.resolve({:xdp, ""})
       assert {:error, {:invalid_interface, 0}} = Target.resolve({:xdp, 0})
+
       assert {:error, {:invalid_target, {:tcx, "eth0", :sideways}}} =
                Target.resolve({:tcx, "eth0", :sideways})
+
       assert {:error, {:invalid_tracepoint_category, ""}} =
                Target.resolve({:tracepoint, "", "sys_enter"})
+
       assert {:error, {:invalid_target, :bogus}} = Target.resolve(:bogus)
     end
 
@@ -109,7 +113,9 @@ defmodule Refract.TargetTest do
                  dir_exists?: fn "/sys/fs/cgroup/system.slice/nginx.service" -> true end
                )
 
-      inactive_runner = fn "systemctl", ["show", "-p", "ControlGroup", "--value", "stopped.service"], _ ->
+      inactive_runner = fn "systemctl",
+                           ["show", "-p", "ControlGroup", "--value", "stopped.service"],
+                           _ ->
         {"\n", 0}
       end
 

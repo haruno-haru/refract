@@ -31,7 +31,8 @@ defmodule Refract.TestRun do
       `max(byte_size(data_in) + 256, requested)`, capped at 1 MiB)
     * `:cpu` - optional non-negative target CPU index (`BPF_F_TEST_RUN_ON_CPU`)
   """
-  @spec run(reference(), binary(), binary(), keyword() | map()) :: {:ok, result()} | {:error, term()}
+  @spec run(reference(), binary(), binary(), keyword() | map()) ::
+          {:ok, result()} | {:error, term()}
   def run(object, prog_name, data_in, opts \\ [])
       when is_binary(prog_name) and is_binary(data_in) and (is_list(opts) or is_map(opts)) do
     if byte_size(data_in) > @max_data_size do
@@ -90,13 +91,15 @@ defmodule Refract.TestRun do
         Map.put(acc, :repeat, n)
 
       {:repeat, other}, _acc ->
-        raise ArgumentError, "invalid :repeat option (expected 1..#{@max_repeat}): #{inspect(other)}"
+        raise ArgumentError,
+              "invalid :repeat option (expected 1..#{@max_repeat}): #{inspect(other)}"
 
       {:data_out_size, sz}, acc when is_integer(sz) and sz >= 0 ->
         Map.put(acc, :data_out_size, min(sz, @max_data_size))
 
       {:data_out_size, other}, _acc ->
-        raise ArgumentError, "invalid :data_out_size option (expected non-negative integer): #{inspect(other)}"
+        raise ArgumentError,
+              "invalid :data_out_size option (expected non-negative integer): #{inspect(other)}"
 
       {:cpu, nil}, acc ->
         Map.put(acc, :cpu, nil)
@@ -105,7 +108,8 @@ defmodule Refract.TestRun do
         Map.put(acc, :cpu, cpu)
 
       {:cpu, other}, _acc ->
-        raise ArgumentError, "invalid :cpu option (expected non-negative integer or nil): #{inspect(other)}"
+        raise ArgumentError,
+              "invalid :cpu option (expected non-negative integer or nil): #{inspect(other)}"
 
       {unknown, _val}, _acc ->
         raise ArgumentError, "unknown Refract.TestRun option: #{inspect(unknown)}"

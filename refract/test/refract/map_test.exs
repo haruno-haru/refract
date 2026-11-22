@@ -62,15 +62,24 @@ defmodule Refract.MapTest do
     assert {:ok, {{192, 168, 10, 0}, 24}} = BpfMap.decode_lpm_ipv4_key(key)
     assert {:ok, "192.168.10.0/24"} = BpfMap.format_lpm_ipv4_key(key)
 
-    assert {:error, :invalid_lpm_ipv4_key} = BpfMap.decode_lpm_ipv4_key(<<33::32-little, 10, 0, 0, 0>>)
-    assert {:error, :invalid_lpm_ipv4_key} = BpfMap.decode_lpm_ipv4_key(<<8::32-little, 10, 0, 0>>)
+    assert {:error, :invalid_lpm_ipv4_key} =
+             BpfMap.decode_lpm_ipv4_key(<<33::32-little, 10, 0, 0, 0>>)
+
+    assert {:error, :invalid_lpm_ipv4_key} =
+             BpfMap.decode_lpm_ipv4_key(<<8::32-little, 10, 0, 0>>)
+
     assert {:error, :invalid_lpm_ipv4_key} = BpfMap.decode_lpm_ipv4_key(<<>>)
-    assert {:error, :invalid_lpm_ipv4_key} = BpfMap.format_lpm_ipv4_key(<<33::32-little, 10, 0, 0, 0>>)
+
+    assert {:error, :invalid_lpm_ipv4_key} =
+             BpfMap.format_lpm_ipv4_key(<<33::32-little, 10, 0, 0, 0>>)
   end
 
   test "put_cidr/4, lookup_cidr/3, and delete_cidr/3 reject malformed CIDRs before calling NIF" do
     dummy = make_ref()
-    assert {:error, :invalid_cidr} = BpfMap.put_cidr(dummy, "cidrs", "10.0.0.0/33", <<1::32-little>>)
+
+    assert {:error, :invalid_cidr} =
+             BpfMap.put_cidr(dummy, "cidrs", "10.0.0.0/33", <<1::32-little>>)
+
     assert {:error, :invalid_cidr} = BpfMap.put_cidr(dummy, "cidrs", "10.0.0.0", <<1::32-little>>)
     assert {:error, :invalid_cidr} = BpfMap.lookup_cidr(dummy, "cidrs", "10.0.0.0/33")
     assert {:error, :invalid_cidr} = BpfMap.lookup_cidr(dummy, "cidrs", "not-an-ip")
@@ -81,8 +90,18 @@ defmodule Refract.MapTest do
   test "compute_fill_ratio/2 and dump/3 option validation handle boundary cases cleanly" do
     assert BpfMap.compute_fill_ratio(0, 0) == %{entries: 0, max_entries: 0, fill_ratio: 0.0}
     assert BpfMap.compute_fill_ratio(0, 100) == %{entries: 0, max_entries: 100, fill_ratio: 0.0}
-    assert BpfMap.compute_fill_ratio(25, 100) == %{entries: 25, max_entries: 100, fill_ratio: 0.25}
-    assert BpfMap.compute_fill_ratio(100, 100) == %{entries: 100, max_entries: 100, fill_ratio: 1.0}
+
+    assert BpfMap.compute_fill_ratio(25, 100) == %{
+             entries: 25,
+             max_entries: 100,
+             fill_ratio: 0.25
+           }
+
+    assert BpfMap.compute_fill_ratio(100, 100) == %{
+             entries: 100,
+             max_entries: 100,
+             fill_ratio: 1.0
+           }
 
     # max_entries: 0 short-circuits cleanly without invoking NIF
     assert {:ok, []} = BpfMap.dump(make_ref(), "tbl", max_entries: 0)

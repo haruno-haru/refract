@@ -75,7 +75,7 @@ defmodule Refract.Packet do
     opt_bytes = if ihl > 5, do: :binary.copy(<<0>>, (ihl - 5) * 4), else: <<>>
     ip_hdr_len = 20 + byte_size(opt_bytes)
     total_len = ip_hdr_len + byte_size(payload)
-    ver_ihl = ((version &&& 0xF) <<< 4) ||| (ihl &&& 0xF)
+    ver_ihl = (version &&& 0xF) <<< 4 ||| (ihl &&& 0xF)
 
     hdr_no_csum =
       <<ver_ihl::8, 0::8, total_len::big-16, 0::big-16, 0::big-16, ttl::8, proto::8, 0::big-16,
@@ -151,9 +151,14 @@ defmodule Refract.Packet do
   @doc """
   Wraps an Ethernet frame with an 802.1Q VLAN tag (`tpid` defaults to `0x8100`).
   """
-  def wrap_vlan(<<dst_mac::binary-size(6), src_mac::binary-size(6), rest::binary>>, vlan_id, tpid \\ @ethertype_8021q)
+  def wrap_vlan(
+        <<dst_mac::binary-size(6), src_mac::binary-size(6), rest::binary>>,
+        vlan_id,
+        tpid \\ @ethertype_8021q
+      )
       when is_integer(vlan_id) and vlan_id in 0..4095 do
-    <<dst_mac::binary-size(6), src_mac::binary-size(6), tpid::big-16, vlan_id::big-16, rest::binary>>
+    <<dst_mac::binary-size(6), src_mac::binary-size(6), tpid::big-16, vlan_id::big-16,
+      rest::binary>>
   end
 
   defp maybe_wrap_vlan(frame, nil), do: frame
@@ -310,7 +315,9 @@ defmodule Refract.Packet do
     record =
       if split_before_sni? do
         # Cut right before the SNI extension (after 5B record + 4B handshake + ch_head + 2B ext_len + prefix_exts)
-        cut = min(5 + 4 + byte_size(ch_head) + 2 + byte_size(prefix_exts_bytes), byte_size(record))
+        cut =
+          min(5 + 4 + byte_size(ch_head) + 2 + byte_size(prefix_exts_bytes), byte_size(record))
+
         binary_part(record, 0, cut)
       else
         record
@@ -407,7 +414,7 @@ defmodule Refract.Packet do
     else
       ethertype =
         case bin do
-          <<ver_ihl::8, _::binary>> when (ver_ihl >>> 4) == 6 -> 0x86DD
+          <<ver_ihl::8, _::binary>> when ver_ihl >>> 4 == 6 -> 0x86DD
           _ -> @ethertype_ipv4
         end
 

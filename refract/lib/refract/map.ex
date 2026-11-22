@@ -310,7 +310,8 @@ defmodule Refract.Map do
   """
   def lookup_prog_id(pinned_map, slot)
       when is_integer(slot) and slot >= 0 and slot <= 0xFFFF_FFFF do
-    with {:ok, <<prog_id::little-unsigned-32>>} <- lookup(pinned_map, <<slot::little-unsigned-32>>) do
+    with {:ok, <<prog_id::little-unsigned-32>>} <-
+           lookup(pinned_map, <<slot::little-unsigned-32>>) do
       {:ok, prog_id}
     end
   end
@@ -330,7 +331,10 @@ defmodule Refract.Map do
   end
 
   defp normalize_prog_ref(_obj, fd) when is_integer(fd), do: fd
-  defp normalize_prog_ref(_obj, {target_obj, pname}) when is_binary(pname), do: {target_obj, pname}
+
+  defp normalize_prog_ref(_obj, {target_obj, pname}) when is_binary(pname),
+    do: {target_obj, pname}
+
   defp normalize_prog_ref(obj, pname) when is_binary(pname) and not is_nil(obj), do: {obj, pname}
   defp normalize_prog_ref(_obj, other), do: other
 
@@ -399,7 +403,8 @@ defmodule Refract.Map do
   Decodes an 8-byte Linux `BPF_MAP_TYPE_LPM_TRIE` IPv4 key binary into
   `{:ok, {{a, b, c, d}, prefix_len}}`.
   """
-  @spec decode_lpm_ipv4_key(term()) :: {:ok, {ipv4_tuple(), 0..32}} | {:error, :invalid_lpm_ipv4_key}
+  @spec decode_lpm_ipv4_key(term()) ::
+          {:ok, {ipv4_tuple(), 0..32}} | {:error, :invalid_lpm_ipv4_key}
   def decode_lpm_ipv4_key(<<prefix_len::little-unsigned-32, a::8, b::8, c::8, d::8>>)
       when prefix_len <= 32 do
     {:ok, {{a, b, c, d}, prefix_len}}
@@ -463,8 +468,11 @@ defmodule Refract.Map do
   @spec lpm_domain_key(String.t()) :: <<_::2080>>
   def lpm_domain_key(domain) do
     case encode_lpm_domain_key(domain) do
-      {:ok, key_bin} -> key_bin
-      {:error, reason} -> raise ArgumentError, "invalid LPM domain #{inspect(domain)}: #{inspect(reason)}"
+      {:ok, key_bin} ->
+        key_bin
+
+      {:error, reason} ->
+        raise ArgumentError, "invalid LPM domain #{inspect(domain)}: #{inspect(reason)}"
     end
   end
 
@@ -697,7 +705,8 @@ defmodule Refract.Map do
 
   defp encode_cidr_strict(_), do: {:error, :invalid_cidr}
 
-  defp encode_cidr_or_ipv4({a, b, c, d}) when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 do
+  defp encode_cidr_or_ipv4({a, b, c, d})
+       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 do
     {:ok, <<32::little-unsigned-32, a::8, b::8, c::8, d::8>>}
   end
 

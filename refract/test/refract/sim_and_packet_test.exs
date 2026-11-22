@@ -36,7 +36,9 @@ defmodule Refract.SimAndPacketTest do
   end
 
   test "Packet constructs valid Ethernet/IPv4/UDP/TCP frames, LPM keys, and 16-byte events" do
-    udp_pkt = Packet.udp(src: "192.0.2.10", dst: "198.51.100.20", sport: 40_000, dport: 53, payload: "hi")
+    udp_pkt =
+      Packet.udp(src: "192.0.2.10", dst: "198.51.100.20", sport: 40_000, dport: 53, payload: "hi")
+
     assert byte_size(udp_pkt) == 14 + 20 + 8 + 2
     assert <<_dmac::48, _smac::48, 0x0800::big-16, 0x45::8, _::binary>> = udp_pkt
 

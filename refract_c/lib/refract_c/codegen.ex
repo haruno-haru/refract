@@ -27,7 +27,7 @@ defmodule RefractC.Codegen do
     * `:includes` - extra header strings emitted as `#include "..."` or `#include <...>`
     * `:debug_trace` - emit per-plug debug RingBuf events (default `false`)
   """
-  @spec generate(IR.Module.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  @spec generate(IR.Module.t(), keyword()) :: {:ok, String.t()}
   def generate(%IR.Module{} = ir, opts \\ []) when is_list(opts) do
     ir = IR.normalize(ir)
     header_mode = Keyword.get(opts, :header_mode, :standalone)
@@ -541,7 +541,10 @@ defmodule RefractC.Codegen do
 
   defp maybe_add_custom_type(acc, :lpm_ipv4, _has_sni?), do: MapSet.put(acc, :lpm_ipv4)
   defp maybe_add_custom_type(acc, {:lpm_bytes, 256}, true), do: acc
-  defp maybe_add_custom_type(acc, {:lpm_bytes, n}, _has_sni?), do: MapSet.put(acc, {:lpm_bytes, n})
+
+  defp maybe_add_custom_type(acc, {:lpm_bytes, n}, _has_sni?),
+    do: MapSet.put(acc, {:lpm_bytes, n})
+
   defp maybe_add_custom_type(acc, {:bytes, n}, _has_sni?), do: MapSet.put(acc, {:bytes, n})
   defp maybe_add_custom_type(acc, _other, _has_sni?), do: acc
 
@@ -639,22 +642,32 @@ defmodule RefractC.Codegen do
   defp emit_global_decl(qual, name, :u8, <<v::8>>, _ro), do: "#{qual}__u8 #{name} = #{v};"
 
   defp emit_global_decl(qual, name, :u16, nil, _ro), do: "#{qual}__u16 #{name} = 0;"
-  defp emit_global_decl(qual, name, :u16, <<v::little-unsigned-16>>, _ro), do: "#{qual}__u16 #{name} = #{v};"
+
+  defp emit_global_decl(qual, name, :u16, <<v::little-unsigned-16>>, _ro),
+    do: "#{qual}__u16 #{name} = #{v};"
 
   defp emit_global_decl(qual, name, :u32, nil, _ro), do: "#{qual}__u32 #{name} = 0U;"
-  defp emit_global_decl(qual, name, :u32, <<v::little-unsigned-32>>, _ro), do: "#{qual}__u32 #{name} = #{v}U;"
+
+  defp emit_global_decl(qual, name, :u32, <<v::little-unsigned-32>>, _ro),
+    do: "#{qual}__u32 #{name} = #{v}U;"
 
   defp emit_global_decl(qual, name, :u64, nil, _ro), do: "#{qual}__u64 #{name} = 0ULL;"
-  defp emit_global_decl(qual, name, :u64, <<v::little-unsigned-64>>, _ro), do: "#{qual}__u64 #{name} = #{v}ULL;"
+
+  defp emit_global_decl(qual, name, :u64, <<v::little-unsigned-64>>, _ro),
+    do: "#{qual}__u64 #{name} = #{v}ULL;"
 
   defp emit_global_decl(qual, name, :i8, nil, _ro), do: "#{qual}__s8 #{name} = 0;"
   defp emit_global_decl(qual, name, :i8, <<v::signed-8>>, _ro), do: "#{qual}__s8 #{name} = #{v};"
 
   defp emit_global_decl(qual, name, :i16, nil, _ro), do: "#{qual}__s16 #{name} = 0;"
-  defp emit_global_decl(qual, name, :i16, <<v::little-signed-16>>, _ro), do: "#{qual}__s16 #{name} = #{v};"
+
+  defp emit_global_decl(qual, name, :i16, <<v::little-signed-16>>, _ro),
+    do: "#{qual}__s16 #{name} = #{v};"
 
   defp emit_global_decl(qual, name, :i32, nil, _ro), do: "#{qual}__s32 #{name} = 0;"
-  defp emit_global_decl(qual, name, :i32, <<v::little-signed-32>>, _ro), do: "#{qual}__s32 #{name} = #{v};"
+
+  defp emit_global_decl(qual, name, :i32, <<v::little-signed-32>>, _ro),
+    do: "#{qual}__s32 #{name} = #{v};"
 
   defp emit_global_decl(qual, name, :i64, nil, _ro), do: "#{qual}__s64 #{name} = 0LL;"
 
@@ -676,7 +689,8 @@ defmodule RefractC.Codegen do
     "#{qual}__be32 #{name} = 0U;"
   end
 
-  defp emit_global_decl(qual, name, t, <<le_v::little-unsigned-32>>, _ro) when t in [:be32, :ipv4] do
+  defp emit_global_decl(qual, name, t, <<le_v::little-unsigned-32>>, _ro)
+       when t in [:be32, :ipv4] do
     "#{qual}__be32 #{name} = (__be32)0x#{Integer.to_string(le_v, 16)}U;"
   end
 
@@ -775,7 +789,9 @@ defmodule RefractC.Codegen do
   end
 
   defp format_byte_initializer(bin) do
-    bytes = for <<b::8 <- bin>>, do: "0x#{b |> Integer.to_string(16) |> String.pad_leading(2, "0")}"
+    bytes =
+      for <<b::8 <- bin>>, do: "0x#{b |> Integer.to_string(16) |> String.pad_leading(2, "0")}"
+
     "{ #{Enum.join(bytes, ", ")} }"
   end
 
@@ -826,7 +842,7 @@ defmodule RefractC.Codegen do
     {specs, lines, _used} =
       Enum.with_index(sni_ops)
       |> Enum.reduce({%{}, [], user_global_names}, fn {{prog_name, %Op{} = op}, idx},
-                                                     {spec_acc, line_acc, used} ->
+                                                      {spec_acc, line_acc, used} ->
         suffix = if idx == 0, do: "", else: "_#{idx + 1}"
         {mode_var, used} = alloc_var_name("tlssni_mode#{suffix}", used)
         {ech_var, used} = alloc_var_name("tlssni_ech_action#{suffix}", used)
@@ -846,7 +862,8 @@ defmodule RefractC.Codegen do
             {:tproxy, p} -> {3, Map.get(op.args, :tproxy_port) || p}
           end
 
-        tproxy_mark_val = Map.get(op.args, :tproxy_mark, if(tproxy_port_val > 0, do: tproxy_port_val, else: 1))
+        tproxy_mark_val =
+          Map.get(op.args, :tproxy_mark, if(tproxy_port_val > 0, do: tproxy_port_val, else: 1))
 
         decls =
           """
@@ -1152,6 +1169,7 @@ defmodule RefractC.Codegen do
     default_debug =
       if ctx.debug_trace and not is_tp? do
         code = Packet.encode_action_code(prog.default_action)
+
         "    if (__refract_dbg_on) __refract_emit_event(&#{IR.debug_ringbuf_name()}, &#{IR.debug_drop_counter_name()}, 0, #{code}, pkt.ipv4_src, pkt.ipv4_dst, pkt.sport_be, pkt.dport_be);\n"
       else
         ""
@@ -1234,7 +1252,10 @@ defmodule RefractC.Codegen do
 
   defp emit_op(%Op{op: :inline_c} = op, prog, ctx, slot, indent) do
     fn_name = inline_helper_name(prog, op)
-    call = if match?({:tracepoint, _}, prog.hook), do: "#{fn_name}(ctx)", else: "#{fn_name}(ctx, &pkt)"
+
+    call =
+      if match?({:tracepoint, _}, prog.hook), do: "#{fn_name}(ctx)", else: "#{fn_name}(ctx, &pkt)"
+
     drop_ret = hook_verdict(prog.hook, :drop)
     pass_ret = hook_verdict(prog.hook, :pass)
     stop_ret = hook_verdict(prog.hook, prog.default_action)
@@ -1288,7 +1309,10 @@ defmodule RefractC.Codegen do
 
   defp emit_op(%Op{op: :match_l4_port, args: args} = op, prog, ctx, slot, indent) do
     proto_const = if args.proto == :udp, do: "IPPROTO_UDP", else: "IPPROTO_TCP"
-    port_field = if Map.get(args, :direction, :dport) == :sport, do: "pkt.sport", else: "pkt.dport"
+
+    port_field =
+      if Map.get(args, :direction, :dport) == :sport, do: "pkt.sport", else: "pkt.dport"
+
     action = Map.get(args, :action, :drop)
     port_cond = Enum.map_join(args.ports, " || ", &"(#{port_field} == #{&1})")
 
@@ -1474,6 +1498,7 @@ defmodule RefractC.Codegen do
           sm = fetch_map!(ctx, ref)
           dm = IR.drop_counter_name(sm.name)
           drop_code = Packet.encode_action_code(:drop)
+
           "    __refract_emit_event(&#{sm.name}, &#{dm}, #{op.plug_id}, #{drop_code}, ev_src4, ev_dst4, fkey.sport, fkey.dport);\n"
       end
 
@@ -1486,6 +1511,7 @@ defmodule RefractC.Codegen do
           sm = fetch_map!(ctx, ref)
           dm = IR.drop_counter_name(sm.name)
           cont_code = Packet.encode_action_code(:cont)
+
           "    __refract_emit_event(&#{sm.name}, &#{dm}, #{op.plug_id}, #{cont_code}, ev_src4, ev_dst4, fkey.sport, fkey.dport);\n"
       end
 
@@ -1836,6 +1862,7 @@ defmodule RefractC.Codegen do
           sm = fetch_map!(ctx, ref)
           dm = IR.drop_counter_name(sm.name)
           ac = Packet.encode_action_code(action)
+
           "#{indent}__refract_emit_event(&#{sm.name}, &#{dm}, #{plug_id}, #{ac}, pkt.ipv4_src, pkt.ipv4_dst, pkt.sport_be, pkt.dport_be);\n"
       end
 
@@ -1848,6 +1875,7 @@ defmodule RefractC.Codegen do
       ""
     else
       ac = Packet.encode_action_code(action)
+
       "#{indent}if (__refract_dbg_on) __refract_emit_event(&#{IR.debug_ringbuf_name()}, &#{IR.debug_drop_counter_name()}, #{plug_id}, #{ac}, pkt.ipv4_src, pkt.ipv4_dst, pkt.sport_be, pkt.dport_be);\n"
     end
   end

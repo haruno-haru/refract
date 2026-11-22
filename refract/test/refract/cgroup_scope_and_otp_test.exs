@@ -115,8 +115,12 @@ defmodule Refract.CgroupScopeAndOtpTest do
       # Uses __sk_buff.data (+76) and data_end (+80), and returns 0 (DROP) / 1 (PASS)
       assert :binary.match(prog.code, <<0x61, 0x67, 76::little-16, 0::little-32>>) != :nomatch
       assert :binary.match(prog.code, <<0x61, 0x68, 80::little-16, 0::little-32>>) != :nomatch
-      assert :binary.match(prog.code, <<0xB4, 0x00, 0::little-16, 0::little-32, 0x95, 0::56>>) != :nomatch
-      assert :binary.match(prog.code, <<0xB4, 0x00, 0::little-16, 1::little-32, 0x95, 0::56>>) != :nomatch
+
+      assert :binary.match(prog.code, <<0xB4, 0x00, 0::little-16, 0::little-32, 0x95, 0::56>>) !=
+               :nomatch
+
+      assert :binary.match(prog.code, <<0xB4, 0x00, 0::little-16, 1::little-32, 0x95, 0::56>>) !=
+               :nomatch
 
       # Header analysis omits :eth on cgroup_skb (L3-only)
       hdrs = IR.analyze_headers(hd(ir.programs))
@@ -201,7 +205,10 @@ defmodule Refract.CgroupScopeAndOtpTest do
       # Malformed L3 IPv4 (ihl=4) and truncated L3 IPv4 (<20B) are dropped by DropInvalid
       bad_ihl_eth = Packet.ipv4(ihl: 4, proto: 6, payload: <<0::160>>)
       assert Sim.run(AppEgressPolicy, :egress, bad_ihl_eth, state).action == :drop
-      assert Sim.run(AppEgressPolicy, :egress, Packet.strip_ethernet(bad_ihl_eth), state).action == :drop
+
+      assert Sim.run(AppEgressPolicy, :egress, Packet.strip_ethernet(bad_ihl_eth), state).action ==
+               :drop
+
       assert Sim.run(AppEgressPolicy, :egress, <<0x45, 0, 0, 10, 0::48>>, state).action == :drop
     end
 
@@ -209,17 +216,56 @@ defmodule Refract.CgroupScopeAndOtpTest do
       state = %{maps: %{deny_ips: ["192.0.2.50"]}}
 
       # TCP dport 8080 -> dropped; UDP dport 8080 -> skipped (wrong proto)
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.tcp(src: "192.0.2.50", dport: 8080), state).action == :drop
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.udp(src: "192.0.2.50", dport: 8080), state).action == :pass
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.tcp(src: "192.0.2.50", dport: 8080),
+               state
+             ).action == :drop
+
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.udp(src: "192.0.2.50", dport: 8080),
+               state
+             ).action == :pass
 
       # UDP sport 53 -> dropped; UDP dport 53 with other sport -> skipped
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.udp(src: "192.0.2.50", sport: 53, dport: 40_000), state).action == :drop
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.udp(src: "192.0.2.50", sport: 40_000, dport: 53), state).action == :pass
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.udp(src: "192.0.2.50", sport: 53, dport: 40_000),
+               state
+             ).action == :drop
+
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.udp(src: "192.0.2.50", sport: 40_000, dport: 53),
+               state
+             ).action == :pass
 
       # match: :either matches both sport and dport on TCP or UDP
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.tcp(src: "192.0.2.50", sport: 9000, dport: 1234), state).action == :drop
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.udp(src: "192.0.2.50", sport: 1234, dport: 9000), state).action == :drop
-      assert Sim.run(ScopeVariantsPolicy, :ingress, Packet.tcp(src: "192.0.2.50", sport: 1234, dport: 5678), state).action == :pass
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.tcp(src: "192.0.2.50", sport: 9000, dport: 1234),
+               state
+             ).action == :drop
+
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.udp(src: "192.0.2.50", sport: 1234, dport: 9000),
+               state
+             ).action == :drop
+
+      assert Sim.run(
+               ScopeVariantsPolicy,
+               :ingress,
+               Packet.tcp(src: "192.0.2.50", sport: 1234, dport: 5678),
+               state
+             ).action == :pass
     end
 
     test "IR static validation rejects invalid scope options and scope inside tracepoint" do
@@ -271,18 +317,30 @@ defmodule Refract.CgroupScopeAndOtpTest do
       assert dis =~ "bpf_get_current_pid_tgid (#14)"
 
       # Sim: allowed PID increments counter, non-matching PID is skipped
-      r_hit = Sim.run(PidFilteredAudit, :sys_enter, <<>>, %{maps: %{__refract_pid_filter: [1234]}, pid: 1234})
+      r_hit =
+        Sim.run(PidFilteredAudit, :sys_enter, <<>>, %{
+          maps: %{__refract_pid_filter: [1234]},
+          pid: 1234
+        })
+
       assert r_hit.action == :ok
       assert r_hit.maps.syscalls[0] == 1
 
-      r_skip = Sim.run(PidFilteredAudit, :sys_enter, <<>>, %{maps: %{__refract_pid_filter: [1234]}, pid: 5678})
+      r_skip =
+        Sim.run(PidFilteredAudit, :sys_enter, <<>>, %{
+          maps: %{__refract_pid_filter: [1234]},
+          pid: 5678
+        })
+
       assert r_skip.action == :ok
       assert Map.get(r_skip.maps.syscalls, 0, 0) == 0
       assert r_skip.trace == [{:pid_filter, {:skip, 5678}}]
 
       # Static pids: option in DSL
       assert Sim.run(StaticPidAudit, :sys_enter, <<>>, %{pid: 4242}).maps.syscalls[0] == 1
-      assert Map.get(Sim.run(StaticPidAudit, :sys_enter, <<>>, %{pid: 1111}).maps.syscalls, 0, 0) == 0
+
+      assert Map.get(Sim.run(StaticPidAudit, :sys_enter, <<>>, %{pid: 1111}).maps.syscalls, 0, 0) ==
+               0
     end
   end
 
@@ -291,18 +349,29 @@ defmodule Refract.CgroupScopeAndOtpTest do
       spec_a = AppEgressPolicy.child_spec(target: {:cgroup, "/sys/fs/cgroup/app_a"})
       spec_b = AppEgressPolicy.child_spec(target: {:cgroup, "/sys/fs/cgroup/app_b"})
       spec_shorthand = AppEgressPolicy.child_spec({:systemd, "nginx.service"})
-      spec_named = AppEgressPolicy.child_spec(name: :custom_egress, target: {:cgroup, "/sys/fs/cgroup/app_a"})
+
+      spec_named =
+        AppEgressPolicy.child_spec(
+          name: :custom_egress,
+          target: {:cgroup, "/sys/fs/cgroup/app_a"}
+        )
 
       assert spec_a.id == {AppEgressPolicy, {:cgroup, "/sys/fs/cgroup/app_a"}}
       assert spec_b.id == {AppEgressPolicy, {:cgroup, "/sys/fs/cgroup/app_b"}}
       assert spec_a.id != spec_b.id
-      assert spec_a.start == {AppEgressPolicy, :start_link, [[target: {:cgroup, "/sys/fs/cgroup/app_a"}]]}
+
+      assert spec_a.start ==
+               {AppEgressPolicy, :start_link, [[target: {:cgroup, "/sys/fs/cgroup/app_a"}]]}
+
       assert spec_a.type == :worker
       assert spec_a.restart == :permanent
       assert spec_a.shutdown == 5_000
 
       assert spec_shorthand.id == {AppEgressPolicy, {:systemd, "nginx.service"}}
-      assert spec_shorthand.start == {AppEgressPolicy, :start_link, [[target: {:systemd, "nginx.service"}]]}
+
+      assert spec_shorthand.start ==
+               {AppEgressPolicy, :start_link, [[target: {:systemd, "nginx.service"}]]}
+
       assert spec_named.id == {AppEgressPolicy, :custom_egress}
     end
 
@@ -314,7 +383,9 @@ defmodule Refract.CgroupScopeAndOtpTest do
                BpfSupervisor.normalize_child({AppEgressPolicy, {:cgroup, "/sys/fs/cgroup/a"}})
 
       assert {AppEgressPolicy, [target: {:systemd, "app.service"}, enable_stats: true]} =
-               BpfSupervisor.normalize_child({AppEgressPolicy, {:systemd, "app.service"}, enable_stats: true})
+               BpfSupervisor.normalize_child(
+                 {AppEgressPolicy, {:systemd, "app.service"}, enable_stats: true}
+               )
 
       # Live OTP Supervisor lifecycle test via Refract.attach/1..2 and Refract.detach/1
       parent = self()

@@ -356,7 +356,8 @@ defmodule Refract.Link do
   def set_attach_target(object, prog_name, target_prog_fd, attach_func_name)
       when is_binary(prog_name) and is_integer(target_prog_fd) and target_prog_fd >= 0 and
              is_binary(attach_func_name) do
-    with :ok <- validate_non_empty_cstr(attach_func_name, {:invalid_attach_func, attach_func_name}) do
+    with :ok <-
+           validate_non_empty_cstr(attach_func_name, {:invalid_attach_func, attach_func_name}) do
       Native.prog_set_attach_target(object, prog_name, target_prog_fd, attach_func_name)
     end
   end
@@ -492,11 +493,13 @@ defmodule Refract.Link do
   end
 
   defp normalize_kprobe_opts(opts) do
-    with :ok <- check_allowed_keys(opts, [:retprobe, :offset, :bpf_cookie], :invalid_kprobe_option),
+    with :ok <-
+           check_allowed_keys(opts, [:retprobe, :offset, :bpf_cookie], :invalid_kprobe_option),
          retprobe = Keyword.get(opts, :retprobe, false),
          true <- is_boolean(retprobe) || {:error, {:invalid_kprobe_option, :retprobe}},
          offset = Keyword.get(opts, :offset, 0),
-         true <- (is_integer(offset) and offset >= 0) || {:error, {:invalid_kprobe_option, :offset}},
+         true <-
+           (is_integer(offset) and offset >= 0) || {:error, {:invalid_kprobe_option, :offset}},
          cookie = Keyword.get(opts, :bpf_cookie, 0),
          true <-
            (is_integer(cookie) and cookie >= 0) || {:error, {:invalid_kprobe_option, :bpf_cookie}} do

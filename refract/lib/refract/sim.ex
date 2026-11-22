@@ -52,7 +52,9 @@ defmodule Refract.Sim do
   def run(module_or_ir, hook_name, packet_bin, state \\ %{}) when is_map(state) do
     ir0 = resolve_ir!(module_or_ir)
     debug_trace = Map.get(state, :debug_trace, Map.get(ir0.meta, :debug_trace, false))
-    debug_sample = Map.get(state, :debug_sample, Map.get(state, :sample, Map.get(ir0.meta, :debug_sample, 1)))
+
+    debug_sample =
+      Map.get(state, :debug_sample, Map.get(state, :sample, Map.get(ir0.meta, :debug_sample, 1)))
 
     ir =
       if debug_trace do
@@ -911,7 +913,9 @@ defmodule Refract.Sim do
   end
 
   defp maybe_sample_debug_packet(%{debug_trace: false} = sim, _prog_name), do: {false, sim}
-  defp maybe_sample_debug_packet(%{debug_sample: s} = sim, _prog_name) when s <= 1, do: {true, sim}
+
+  defp maybe_sample_debug_packet(%{debug_sample: s} = sim, _prog_name) when s <= 1,
+    do: {true, sim}
 
   defp maybe_sample_debug_packet(%{debug_sample: sample} = sim, prog_name) do
     key = {:debug_sample, prog_name}

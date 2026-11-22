@@ -51,7 +51,18 @@ defmodule LiveVerifyHelpers do
         {out, status} =
           System.cmd(
             taskset,
-            ["-c", Integer.to_string(cpu), "ping", "-c", Integer.to_string(count), "-i", "0.01", "-W", "2", peer_ip],
+            [
+              "-c",
+              Integer.to_string(cpu),
+              "ping",
+              "-c",
+              Integer.to_string(count),
+              "-i",
+              "0.01",
+              "-W",
+              "2",
+              peer_ip
+            ],
             stderr_to_stdout: true
           )
 
@@ -68,8 +79,8 @@ defmodule LiveVerifyHelpers do
   end
 
   def decode_event(
-        <<seq::little-64, ts_ns::little-64, pkt_len::little-32, version::little-32, tag::little-32,
-          _pad::little-32>>
+        <<seq::little-64, ts_ns::little-64, pkt_len::little-32, version::little-32,
+          tag::little-32, _pad::little-32>>
       ) do
     %{seq: seq, ts_ns: ts_ns, pkt_len: pkt_len, version: version, tag: tag}
   end
@@ -397,10 +408,23 @@ H.assert!(
   Refract.hot_swap(srv, {:c_source, H.invalid_xdp_c_source()})
 
 {:ok, after_bad_swap} = Refract.status(srv)
-H.assert!(rollback_errno == :eacces, "bad hot_swap should fail with :eacces, got #{inspect(rollback_errno)}")
+
+H.assert!(
+  rollback_errno == :eacces,
+  "bad hot_swap should fail with :eacces, got #{inspect(rollback_errno)}"
+)
+
 H.assert!(byte_size(rollback_log) > 20, "verifier log must be non-empty")
-H.assert!(after_bad_swap.program.id == swap_meta.new_prog_id, "failed hot_swap must keep active v2 prog")
-IO.puts("Transactional bad-program hot_swap rollback: PASS (errno=#{rollback_errno}, log=#{byte_size(rollback_log)} B)")
+
+H.assert!(
+  after_bad_swap.program.id == swap_meta.new_prog_id,
+  "failed hot_swap must keep active v2 prog"
+)
+
+IO.puts(
+  "Transactional bad-program hot_swap rollback: PASS (errno=#{rollback_errno}, log=#{byte_size(rollback_log)} B)"
+)
+
 IO.puts("PROOF 3: PASS")
 
 # ---------------------------------------------------------------------------
@@ -433,11 +457,17 @@ H.assert!(st4.link.id in all_link_ids, "link_id in list_links")
 H.assert!(Enum.all?(prog.map_ids, &(&1 in all_map_ids)), "map_ids in list_maps")
 
 # Cross-check exact id, tag, run_cnt against bpftool -j
-{bpftool_json, 0} = System.cmd("bpftool", ["prog", "show", "id", Integer.to_string(prog.id), "-j"])
+{bpftool_json, 0} =
+  System.cmd("bpftool", ["prog", "show", "id", Integer.to_string(prog.id), "-j"])
+
 IO.puts("bpftool -j: #{String.trim(bpftool_json)}")
 H.assert!(String.contains?(bpftool_json, "\"id\":#{prog.id}"), "bpftool id mismatch")
 H.assert!(String.contains?(bpftool_json, "\"tag\":\"#{prog.tag}\""), "bpftool tag mismatch")
-H.assert!(String.contains?(bpftool_json, "\"run_cnt\":#{prog.run_cnt}"), "bpftool run_cnt mismatch")
+
+H.assert!(
+  String.contains?(bpftool_json, "\"run_cnt\":#{prog.run_cnt}"),
+  "bpftool run_cnt mismatch"
+)
 
 # Batch map lookup across stats_map (4 array slots, batch_size=2 to force multi-batch pagination)
 {:ok, batch_entries} = Server.map_lookup_batch(srv, "stats_map", 2, 16)
@@ -464,7 +494,10 @@ first_err_line =
   |> Enum.find(&String.contains?(&1, "invalid"))
   |> Kernel.||(String.slice(bad_log, 0, 140))
 
-IO.puts("Verifier rejection captured cleanly: errno=#{bad_errno}, excerpt=#{inspect(first_err_line)}")
+IO.puts(
+  "Verifier rejection captured cleanly: errno=#{bad_errno}, excerpt=#{inspect(first_err_line)}"
+)
+
 H.assert!(bad_errno == :eacces, "expected :eacces on invalid BPF load, got #{inspect(bad_errno)}")
 H.assert!(byte_size(bad_log) > 20, "expected kernel verifier diagnostic string")
 
@@ -487,6 +520,7 @@ IO.puts("PROOF 4: PASS")
 # PROOF 5: Pure-Elixir Zero-clang Live Compile + Pure->Pure Atomic Hot-Swap
 # ---------------------------------------------------------------------------
 IO.puts("\n--- PROOF 5: Pure-Elixir Zero-clang Compile -> Linux Verifier + Pure->Pure Swap ---")
+
 {:ok, pure_elf_v1, pure_compile_v1_us} =
   Compiler.Pure.xdp_packet_counter(name: "pure_xdp_cnt", map_name: "pkt_cnt", max_entries: 1)
 
@@ -534,9 +568,22 @@ IO.puts(
 
 H.assert!(pure_compile_v1_us < 10_000, "pure Elixir compile must be < 10 ms")
 H.assert!(pure_cnt_v1 >= 5, "expected pure-Elixir v1 pkt_cnt >= 5, got #{pure_cnt_v1}")
-H.assert!(pure_cnt_v2 >= pure_cnt_v1 + 5, "expected continuous pkt_cnt across Pure->Pure hot_swap")
-H.assert!(pure_st_v2.link.id == pure_st_v1.link.id, "link_id must stay identical on Pure->Pure swap")
-H.assert!(pure_st_v2.program.id != pure_st_v1.program.id, "prog_id must change on Pure->Pure swap")
+
+H.assert!(
+  pure_cnt_v2 >= pure_cnt_v1 + 5,
+  "expected continuous pkt_cnt across Pure->Pure hot_swap"
+)
+
+H.assert!(
+  pure_st_v2.link.id == pure_st_v1.link.id,
+  "link_id must stay identical on Pure->Pure swap"
+)
+
+H.assert!(
+  pure_st_v2.program.id != pure_st_v1.program.id,
+  "prog_id must change on Pure->Pure swap"
+)
+
 H.assert!("pkt_cnt" in pure_swap_meta.reused_maps, "pkt_cnt must be reused on Pure->Pure swap")
 H.assert!(pure_st_v2.program.run_cnt >= 5, "expected pure-Elixir v2 run_cnt >= 5")
 H.assert!(pure_st_v2.program.btf_id > 0, "expected valid kernel btf_id for pure-Elixir BTF")
@@ -568,7 +615,11 @@ IO.puts(
     "tp_cnt=#{tp_calls} run_cnt=#{tp_pinfo.run_cnt} link_destroy=#{inspect(destroy_res)}"
 )
 
-H.assert!(destroy_res == :ok, "tracepoint link_destroy must return :ok, got #{inspect(destroy_res)}")
+H.assert!(
+  destroy_res == :ok,
+  "tracepoint link_destroy must return :ok, got #{inspect(destroy_res)}"
+)
+
 H.assert!(tp_calls > 0, "expected tracepoint counter > 0")
 H.assert!(tp_linfo.id not in links_after_tp_destroy, "destroyed tracepoint link must disappear")
 
@@ -632,7 +683,10 @@ IO.puts("PROOF 6: PASS")
 # PROOF 7: enable_stats: false Default + Dynamic Runtime Toggle
 # ---------------------------------------------------------------------------
 IO.puts("\n--- PROOF 7: enable_stats: false Default + Dynamic Runtime Toggle ---")
-{:ok, stats_elf, _} = Compiler.Pure.xdp_packet_counter(name: "pure_stats_toggle", map_name: "pkt_cnt")
+
+{:ok, stats_elf, _} =
+  Compiler.Pure.xdp_packet_counter(name: "pure_stats_toggle", map_name: "pkt_cnt")
+
 {:ok, stats_srv} = Refract.attach(stats_elf, {:xdp, ifname}, program: "pure_stats_toggle")
 
 {:ok, st_init} = Refract.status(stats_srv)
@@ -664,7 +718,12 @@ H.assert!(cnt_off >= 5, "packets must still be counted while stats disabled")
 H.assert!(st_on.stats_enabled == true, "enable_stats/1 must set stats_enabled=true")
 H.assert!(st_on.program.run_cnt >= 5, "run_cnt must increment after enable_stats/1")
 H.assert!(st_off2.stats_enabled == false, "disable_stats/1 must set stats_enabled=false")
-H.assert!(st_off2.program.run_cnt == run_cnt_at_disable, "run_cnt must freeze after disable_stats/1")
+
+H.assert!(
+  st_off2.program.run_cnt == run_cnt_at_disable,
+  "run_cnt must freeze after disable_stats/1"
+)
+
 H.assert!(cnt_off2 >= cnt_on + 5, "packets must continue incrementing after disable_stats/1")
 IO.puts("PROOF 7: PASS")
 
@@ -722,7 +781,12 @@ IO.puts(
 )
 
 H.assert!(packed_st.ringbuf_mode == :packed, "ringbuf_mode must be :packed")
-H.assert!(packed_seqs == expected_seqs, "packed ringbuf sequences must be 1..N with zero gaps/dups")
+
+H.assert!(
+  packed_seqs == expected_seqs,
+  "packed ringbuf sequences must be 1..N with zero gaps/dups"
+)
+
 IO.puts("PROOF 8: PASS")
 
 # ---------------------------------------------------------------------------
@@ -730,8 +794,13 @@ IO.puts("PROOF 8: PASS")
 # ---------------------------------------------------------------------------
 IO.puts("\n--- PROOF 9: Native PERCPU_ARRAY Multi-CPU Counter ---")
 {:ok, ncpus} = BpfMap.num_possible_cpus()
+
 {:ok, pcpu_elf, pcpu_compile_us} =
-  Compiler.Pure.xdp_percpu_packet_counter(name: "pure_pcpu_xdp", map_name: "pcpu_cnt", max_entries: 2)
+  Compiler.Pure.xdp_percpu_packet_counter(
+    name: "pure_pcpu_xdp",
+    map_name: "pcpu_cnt",
+    max_entries: 2
+  )
 
 {:ok, pcpu_srv} = Refract.attach(pcpu_elf, {:xdp, ifname}, program: "pure_pcpu_xdp")
 
@@ -845,8 +914,17 @@ IO.puts(
 H.assert!(pin_st2.adopted == true, "Server 2 must adopt existing pinned link")
 H.assert!(pin_st2.link.id == pinned_link_id, "adopted link_id must match pre-crash link_id")
 H.assert!(cnt_after_adopt >= cnt_before_kill + 10, "zero packets lost while server was dead")
-H.assert!(pin_swap_meta.link_id == pinned_link_id, "hot_swap on adopted server must preserve link_id")
-H.assert!(cnt_after_swap >= cnt_after_adopt + 10, "counter must continue after hot_swap on adopted server")
+
+H.assert!(
+  pin_swap_meta.link_id == pinned_link_id,
+  "hot_swap on adopted server must preserve link_id"
+)
+
+H.assert!(
+  cnt_after_swap >= cnt_after_adopt + 10,
+  "counter must continue after hot_swap on adopted server"
+)
+
 H.assert!(pinned_link_id not in links_after_unpin, "unpin_and_stop must detach pinned link")
 H.assert!(not File.exists?(pin_dir), "unpin_and_stop must remove empty pin_dir")
 IO.puts("PROOF 10: PASS")
@@ -978,12 +1056,31 @@ IO.puts(
 
 H.assert!(dbg_st.debug_active == true, "debug_active must be true during debug")
 H.assert!(length(dbg_traces) >= 5, "must receive decoded per-plug debug traces")
-H.assert!(Enum.any?(dbg_traces, &(is_atom(&1.plug) and is_binary(&1.src_ip))), "traces must decode plug and IPs")
+
+H.assert!(
+  Enum.any?(dbg_traces, &(is_atom(&1.plug) and is_binary(&1.src_ip))),
+  "traces must decode plug and IPs"
+)
+
 H.assert!(post_dbg_st.debug_active == false, "debug_active must be false after undebug")
-H.assert!(post_dbg_st.hooks.ingress.link.id == pre_dbg_ingress_link, "ingress link_id must remain identical")
-H.assert!(post_dbg_st.hooks.egress.link.id == pre_dbg_egress_link, "egress link_id must remain identical")
+
+H.assert!(
+  post_dbg_st.hooks.ingress.link.id == pre_dbg_ingress_link,
+  "ingress link_id must remain identical"
+)
+
+H.assert!(
+  post_dbg_st.hooks.egress.link.id == pre_dbg_egress_link,
+  "egress link_id must remain identical"
+)
+
 H.assert!(mid_dbg_cnt >= pre_dbg_cnt + 5, "live counter must stay continuous across debug swap")
-H.assert!(post_dbg_cnt >= mid_dbg_cnt + 5, "live counter must stay continuous across undebug swap")
+
+H.assert!(
+  post_dbg_cnt >= mid_dbg_cnt + 5,
+  "live counter must stay continuous across undebug swap"
+)
+
 H.assert!(post_dbg_st.ringbuf_drops["alerts"] == 0, "alerts ringbuf_drops must be 0")
 
 # ---------------------------------------------------------------------------
@@ -993,7 +1090,11 @@ IO.puts("\n--- PROOF 17: Refract.prog_dump/2 + Refract.Disasm ---")
 {:ok, dump} = Refract.prog_dump(gw_srv, :ingress)
 disasm_text = Refract.disasm(dump.xlated)
 disasm_lines = String.split(disasm_text, "\n", trim: true)
-IO.puts("prog_dump: xlated=#{byte_size(dump.xlated)} B jited=#{byte_size(dump.jited)} B disasm_lines=#{length(disasm_lines)}")
+
+IO.puts(
+  "prog_dump: xlated=#{byte_size(dump.xlated)} B jited=#{byte_size(dump.jited)} B disasm_lines=#{length(disasm_lines)}"
+)
+
 H.assert!(byte_size(dump.xlated) > 0, "xlated bytecode must be non-empty")
 H.assert!(byte_size(dump.jited) > 0, "jited native ARM64 code must be non-empty")
 H.assert!(length(disasm_lines) > 0, "disasm must decode kernel xlated instructions")
@@ -1009,17 +1110,22 @@ test_maps = %{bad_cidrs: ["10.99.0.0/16"]}
 
 cases = [
   {"udp_53_drop", :ingress, Packet.udp(src: "10.98.1.2", dst: "198.51.100.1", dport: 53), :drop},
-  {"tcp_443_pass", :ingress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443), :pass},
-  {"lpm_cidr_hit", :ingress, Packet.tcp(src: "10.99.1.2", dst: "198.51.100.1", dport: 443), :drop},
-  {"lpm_cidr_miss", :ingress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443), :pass},
+  {"tcp_443_pass", :ingress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443),
+   :pass},
+  {"lpm_cidr_hit", :ingress, Packet.tcp(src: "10.99.1.2", dst: "198.51.100.1", dport: 443),
+   :drop},
+  {"lpm_cidr_miss", :ingress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443),
+   :pass},
   {"invalid_ipv4_short", :ingress, Packet.raw(size: 20, ethertype: 0x0800), :drop},
   {"invalid_ipv4_ihl", :ingress, Packet.ipv4(ihl: 3), :drop},
   {"tcx_smtp_drop", :egress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 25), :drop},
-  {"tcx_https_pass", :egress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443), :pass}
+  {"tcx_https_pass", :egress, Packet.tcp(src: "10.98.1.2", dst: "198.51.100.1", dport: 443),
+   :pass}
 ]
 
 Enum.each(cases, fn {label, hook, pkt, expected} ->
-  {:ok, res} = BpfTest.run(LiveVerifyGateway, hook, pkt, mode: :both, maps: test_maps, repeat: 100)
+  {:ok, res} =
+    BpfTest.run(LiveVerifyGateway, hook, pkt, mode: :both, maps: test_maps, repeat: 100)
 
   IO.puts(
     "  #{label}: sim=#{res.sim.action} kernel=#{res.kernel.action} " <>
@@ -1072,7 +1178,9 @@ end
 H.ping!(peer_ip, 5)
 {:ok, mig_cnt1} = Server.map_lookup_percpu_sum_u64(mig_srv, "mig_cnt", <<0::little-32>>)
 
-{:ok, mig_meta} = Refract.hot_swap(mig_srv, LiveMigV2, migrate: true, reconcile_mode: :overwrite_missing)
+{:ok, mig_meta} =
+  Refract.hot_swap(mig_srv, LiveMigV2, migrate: true, reconcile_mode: :overwrite_missing)
+
 H.ping!(peer_ip, 5)
 {:ok, mig_st2} = Refract.status(mig_srv)
 {:ok, mig_cnt2} = Server.map_lookup_percpu_sum_u64(mig_srv, "mig_cnt", <<0::little-32>>)
@@ -1090,7 +1198,12 @@ IO.puts(
 H.assert!(mig_st2.link.id == mig_st1.link.id, "migration hot_swap must keep identical link_id")
 H.assert!(mig_st2.maps["exact_ips"].max_entries == 256, "migrated map must have max_entries=256")
 H.assert!("mig_cnt" in mig_meta.reused_maps, "unchanged mig_cnt must be reused via reuse_fd")
-H.assert!(v_ip1 == <<1::little-32>> and v_ip2 == <<2::little-32>>, "migrated HASH entries must be preserved")
+
+H.assert!(
+  v_ip1 == <<1::little-32>> and v_ip2 == <<2::little-32>>,
+  "migrated HASH entries must be preserved"
+)
+
 H.assert!(mig_cnt2 >= mig_cnt1 + 5, "reused counter must remain continuous across migration")
 IO.puts("PROOF 14: PASS")
 
@@ -1113,7 +1226,10 @@ busy_res = Link.attach_xdp(xobj2, "xdp_guard_2", ifname, mode: :auto, exclusive:
 :ok = Link.destroy(xlink1)
 :ok = Refract.close(xobj1)
 
-H.assert!(match?({:error, {:xdp_busy, _}}, busy_res), "2nd exclusive XDP attach must return {:error, {:xdp_busy, _}}")
+H.assert!(
+  match?({:error, {:xdp_busy, _}}, busy_res),
+  "2nd exclusive XDP attach must return {:error, {:xdp_busy, _}}"
+)
 
 {:ok, tcx_elf_a} = Compiler.C.compile(H.tcx_c_source(), compile_opts)
 {:ok, %{object: tobj1}} = Refract.open_mem(tcx_elf_a)
@@ -1122,7 +1238,9 @@ H.assert!(match?({:error, {:xdp_busy, _}}, busy_res), "2nd exclusive XDP attach 
 
 {:ok, %{object: tobj2}} = Refract.open_mem(tcx_elf_a)
 :ok = Refract.load(tobj2)
-{:ok, tlink2} = Link.attach_tcx(tobj2, "tcx_pass_ingress", ifname, :ingress, position: {:after, tlink1})
+
+{:ok, tlink2} =
+  Link.attach_tcx(tobj2, "tcx_pass_ingress", ifname, :ingress, position: {:after, tlink1})
 
 {:ok, tl1_info} = Link.info(tlink1)
 {:ok, tl2_info} = Link.info(tlink2)

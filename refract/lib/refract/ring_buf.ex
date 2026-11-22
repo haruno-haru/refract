@@ -58,7 +58,8 @@ defmodule Refract.RingBuf do
     if is_integer(max_events) and max_events > 0 do
       Native.ringbuf_consume(ringbuf, max_events)
     else
-      raise ArgumentError, "expected :max_events to be a positive integer, got: #{inspect(max_events)}"
+      raise ArgumentError,
+            "expected :max_events to be a positive integer, got: #{inspect(max_events)}"
     end
   end
 

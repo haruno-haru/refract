@@ -530,7 +530,9 @@ defmodule Refract.SchemaTest do
       assert {:ok, [22, 80, 443, 8443]} = Schema.decode(spec, full_bin)
 
       assert {:error, {:array_too_long, 5, 4}} = Schema.encode(spec, [1, 2, 3, 4, 5])
-      assert {:error, {:invalid_array_value, ^spec, :not_a_list}} = Schema.encode(spec, :not_a_list)
+
+      assert {:error, {:invalid_array_value, ^spec, :not_a_list}} =
+               Schema.encode(spec, :not_a_list)
 
       # Nested arrays of big-endian ports and IPv4s
       ip_arr = {:array, :ipv4, 2}
@@ -549,9 +551,15 @@ defmodule Refract.SchemaTest do
 
       assert Schema.byte_size(cfg_spec) == 1 + 16 + 6
       assert {:ok, %{offset: 0, size: 1, type: :bool}} = Schema.field_offset(cfg_spec, :enabled)
-      assert {:ok, %{offset: 1, size: 16, type: {:string, 16}}} = Schema.field_offset(cfg_spec, :target_comm)
-      assert {:ok, %{offset: 17, size: 6, type: {:array, :be16, 3}}} = Schema.field_offset(cfg_spec, :ports)
-      assert {:ok, %{offset: 19, size: 2, type: :be16}} = Schema.field_offset(cfg_spec, [:ports, 1])
+
+      assert {:ok, %{offset: 1, size: 16, type: {:string, 16}}} =
+               Schema.field_offset(cfg_spec, :target_comm)
+
+      assert {:ok, %{offset: 17, size: 6, type: {:array, :be16, 3}}} =
+               Schema.field_offset(cfg_spec, :ports)
+
+      assert {:ok, %{offset: 19, size: 2, type: :be16}} =
+               Schema.field_offset(cfg_spec, [:ports, 1])
 
       val = %{enabled: true, target_comm: "beam.smp", ports: [80, 443]}
       assert {:ok, bin} = Schema.encode(cfg_spec, val)
@@ -559,9 +567,13 @@ defmodule Refract.SchemaTest do
       assert decoded == %{enabled: true, target_comm: "beam.smp", ports: [80, 443, 0]}
 
       # {:string, 16} and {:bytes, 16} have identical byte size but distinct fingerprints
-      assert Schema.compile!({:string, 16}).fingerprint != Schema.compile!({:bytes, 16}).fingerprint
+      assert Schema.compile!({:string, 16}).fingerprint !=
+               Schema.compile!({:bytes, 16}).fingerprint
+
       assert Schema.compile!(:bool).fingerprint != Schema.compile!(:u8).fingerprint
-      assert Schema.compile!({:array, :u8, 4}).fingerprint != Schema.compile!({:bytes, 4}).fingerprint
+
+      assert Schema.compile!({:array, :u8, 4}).fingerprint !=
+               Schema.compile!({:bytes, 4}).fingerprint
     end
   end
 end

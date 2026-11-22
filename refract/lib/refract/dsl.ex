@@ -141,7 +141,10 @@ defmodule Refract.DSL do
     quote do
       @__refract_maps__ struct!(
                          Refract.IR.MapDef,
-                         Keyword.merge([id: unquote(id), name: Atom.to_string(unquote(id))], unquote(opts))
+                         Keyword.merge(
+                           [id: unquote(id), name: Atom.to_string(unquote(id))],
+                           unquote(opts)
+                         )
                        )
     end
   end
@@ -316,10 +319,17 @@ defmodule Refract.DSL do
         end)
         |> then(fn m ->
           case Keyword.get(__opts__, :pids) do
-            nil -> m
-            single when is_integer(single) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, [single])
-            list when is_list(list) -> m |> Map.put(:filter_pids, true) |> Map.put(:pids, list)
-            other -> Map.put(m, :pids, other)
+            nil ->
+              m
+
+            single when is_integer(single) ->
+              m |> Map.put(:filter_pids, true) |> Map.put(:pids, [single])
+
+            list when is_list(list) ->
+              m |> Map.put(:filter_pids, true) |> Map.put(:pids, list)
+
+            other ->
+              Map.put(m, :pids, other)
           end
         end)
 
@@ -379,7 +389,13 @@ defmodule Refract.DSL do
     line = __CALLER__.line
 
     quote do
-      Refract.DSL.__add_plug__(__MODULE__, unquote(plug_mod), unquote(opts), unquote(file), unquote(line))
+      Refract.DSL.__add_plug__(
+        __MODULE__,
+        unquote(plug_mod),
+        unquote(opts),
+        unquote(file),
+        unquote(line)
+      )
     end
   end
 
@@ -511,7 +527,8 @@ defmodule Refract.DSL do
           raise CompileError,
             file: file,
             line: line,
-            description: "invalid global type #{inspect(type)} for #{inspect(name)}: #{inspect(reason)}"
+            description:
+              "invalid global type #{inspect(type)} for #{inspect(name)}: #{inspect(reason)}"
       end
 
     readonly = Keyword.get(opts, :readonly, true)
@@ -520,7 +537,8 @@ defmodule Refract.DSL do
       raise CompileError,
         file: file,
         line: line,
-        description: "global #{inspect(name)} :readonly option must be boolean, got: #{inspect(readonly)}"
+        description:
+          "global #{inspect(name)} :readonly option must be boolean, got: #{inspect(readonly)}"
     end
 
     has_default? = Keyword.has_key?(opts, :default)
@@ -592,7 +610,8 @@ defmodule Refract.DSL do
     raise CompileError,
       file: file,
       line: line,
-      description: "c_preamble/1 expects ~BPFC\"\"\"...\"\"\" or a binary string, got: #{inspect(other)}"
+      description:
+        "c_preamble/1 expects ~BPFC\"\"\"...\"\"\" or a binary string, got: #{inspect(other)}"
   end
 
   @doc false
@@ -665,7 +684,8 @@ defmodule Refract.DSL do
       raise CompileError,
         file: file,
         line: line,
-        description: "plug/drop/pass must be called inside an xdp, tcx, cgroup, or trace hook block"
+        description:
+          "plug/drop/pass must be called inside an xdp, tcx, cgroup, or trace hook block"
     end
 
     {plug_maps, ops} = BpfPlug.expand(plug_mod, opts, file: file, line: line)

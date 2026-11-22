@@ -20,7 +20,7 @@ defmodule Refract.Compiler.C do
   @em_bpf 247
 
   @doc """
-  Implements `Refract.Compiler.compile_ir/2` for `use RefractC` modules.
+  Implements `c:Refract.Compiler.compile_ir/2` for `use RefractC` modules.
 
   Lowers `%Refract.IR.Module{}` via `RefractC.Codegen.generate/2`, compiles the
   C CO-RE source with `clang -target bpf`, and statically links any
@@ -32,7 +32,9 @@ defmodule Refract.Compiler.C do
   def compile_ir(%IR.Module{} = ir_module, opts \\ []) when is_list(opts) do
     t0 = System.monotonic_time(:microsecond)
     merged_opts = Keyword.merge(ir_module.compiler_opts || [], opts)
-    debug_trace = Keyword.get(merged_opts, :debug_trace, Map.get(ir_module.meta, :debug_trace, false))
+
+    debug_trace =
+      Keyword.get(merged_opts, :debug_trace, Map.get(ir_module.meta, :debug_trace, false))
 
     prepared_ir =
       if debug_trace do
@@ -213,7 +215,8 @@ defmodule Refract.Compiler.C do
     extra_dirs = resolve_include_dirs(Keyword.get(opts, :include_dirs, []), caller_dir)
 
     candidates =
-      (extra_dirs ++ cpath_dirs() ++ multiarch_include_dirs() ++ ["/usr/include", "/usr/local/include"])
+      (extra_dirs ++
+         cpath_dirs() ++ multiarch_include_dirs() ++ ["/usr/include", "/usr/local/include"])
       |> Enum.uniq()
 
     Enum.any?(candidates, fn dir ->
@@ -410,7 +413,8 @@ defmodule Refract.Compiler.C do
       "-Wall",
       "-Wno-unused-value",
       "-Wno-pointer-sign"
-    ] ++ include_args ++ defines ++ cflags ++ extra_flags ++ ["-x", "c", "-c", src_path, "-o", "-"]
+    ] ++
+      include_args ++ defines ++ cflags ++ extra_flags ++ ["-x", "c", "-c", src_path, "-o", "-"]
   end
 
   defp build_define_args(defines) when is_map(defines) do
