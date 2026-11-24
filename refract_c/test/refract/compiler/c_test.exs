@@ -42,8 +42,7 @@ defmodule Refract.Compiler.CTest do
         assert {:ok, elf, elapsed_us} = C.compile_timed(valid_src, vmlinux: false)
         assert elapsed_us >= 0
 
-        assert <<0x7F, "ELF", 2, 1, 1, 0, _pad::64, 1::little-16, 247::little-16, _rest::binary>> =
-                 elf
+        assert <<0x7F, "ELF", 2, 1, 1, 0, _::64, 1::little-16, 247::little-16, _::binary>> = elf
 
         assert :binary.match(elf, "xdp_pass_only\0") != :nomatch
 

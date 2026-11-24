@@ -205,6 +205,7 @@ defmodule Refract.Probe do
   defp evaluate_linux_feature(caps, feat) when feat in [:cgroup_skb, :cgroup] do
     ver = kernel_version(caps)
     ver_str = format_version(ver)
+    has_cgroup_link = get_nested_bool(caps, [:links, :cgroup_link], true)
 
     []
     |> check_cond(
@@ -212,7 +213,7 @@ defmodule Refract.Probe do
       "cgroup bpf_link requires Linux >= 5.7 (detected #{ver_str}); upgrade kernel"
     )
     |> check_cond(
-      not version_at_least?(ver, {5, 7, 0}) or get_nested_bool(caps, [:links, :cgroup_link], true),
+      not version_at_least?(ver, {5, 7, 0}) or has_cgroup_link,
       "cgroup link support is unavailable on Linux #{ver_str}"
     )
     |> check_cond(

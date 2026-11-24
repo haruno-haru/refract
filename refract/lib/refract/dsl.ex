@@ -140,12 +140,12 @@ defmodule Refract.DSL do
   defmacro bpf_map(id, opts) do
     quote do
       @__refract_maps__ struct!(
-                         Refract.IR.MapDef,
-                         Keyword.merge(
-                           [id: unquote(id), name: Atom.to_string(unquote(id))],
-                           unquote(opts)
-                         )
-                       )
+                          Refract.IR.MapDef,
+                          Keyword.merge(
+                            [id: unquote(id), name: Atom.to_string(unquote(id))],
+                            unquote(opts)
+                          )
+                        )
     end
   end
 
@@ -169,12 +169,12 @@ defmodule Refract.DSL do
 
     quote do
       @__refract_globals__ Refract.DSL.__build_global__(
-                            unquote(name),
-                            unquote(type),
-                            unquote(opts),
-                            unquote(file),
-                            unquote(line)
-                          )
+                             unquote(name),
+                             unquote(type),
+                             unquote(opts),
+                             unquote(file),
+                             unquote(line)
+                           )
     end
   end
 
@@ -194,10 +194,10 @@ defmodule Refract.DSL do
 
     quote do
       @__refract_c_preamble__ Refract.DSL.__build_c_preamble__(
-                               unquote(code_or_inline),
-                               unquote(file),
-                               unquote(line)
-                             )
+                                unquote(code_or_inline),
+                                unquote(file),
+                                unquote(line)
+                              )
     end
   end
 

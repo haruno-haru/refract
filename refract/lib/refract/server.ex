@@ -1243,7 +1243,10 @@ defmodule Refract.Server do
     drain_debug_ringbuf_batch(state)
   end
 
-  def handle_info({:refract_debug_drain, ref}, %{debug_ringbuf: drb, debug_drain_ref: ref} = state)
+  def handle_info(
+        {:refract_debug_drain, ref},
+        %{debug_ringbuf: drb, debug_drain_ref: ref} = state
+      )
       when drb != nil and ref != nil do
     state = %{state | debug_drain_ref: nil}
     drain_debug_ringbuf_batch(state)
@@ -2716,7 +2719,7 @@ defmodule Refract.Server do
 
           {:error, _} = err ->
             Enum.each(acc, fn {_h, e, was_adopted} ->
-              if (not was_adopted and e.link) && e.pinned_path do
+              if !was_adopted && e.link && e.pinned_path do
                 _ = Link.unpin(e.link, e.pinned_path)
               end
 

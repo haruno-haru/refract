@@ -240,7 +240,8 @@ defmodule Refract.Compiler.Pure do
 
     cond do
       has_tls_sni_c? ->
-        {:error, "RefractC.Plugs.TLSSNI requires :refract_c; switch 'use Refract' to 'use RefractC'"}
+        {:error,
+         "RefractC.Plugs.TLSSNI requires :refract_c; switch 'use Refract' to 'use RefractC'"}
 
       has_inline_c? or has_preamble? or has_globals? ->
         {:error,
@@ -2194,12 +2195,13 @@ defmodule Refract.Compiler.Pure do
         end)
       ])
 
-    func_info_len = byte_size(func_info_body)
+    fi_len = byte_size(func_info_body)
 
-    btf_ext_bin =
-      <<@btf_magic::little-16, 1::8, 0::8, 32::little-32, 0::little-32, func_info_len::little-32,
-        func_info_len::little-32, 0::little-32, func_info_len::little-32, 0::little-32>> <>
-        func_info_body
+    btf_ext_header =
+      <<@btf_magic::little-16, 1::8, 0::8, 32::little-32, 0::little-32, fi_len::little-32,
+        fi_len::little-32, 0::little-32, fi_len::little-32, 0::little-32>>
+
+    btf_ext_bin = btf_ext_header <> func_info_body
 
     {header <> types_bin <> str_bin, btf_ext_bin, map_layout}
   end

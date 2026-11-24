@@ -53,8 +53,8 @@ defmodule Refract do
 
   @c_compiler_mod Module.concat([__MODULE__, "Compiler", "C"])
   @missing_refract_c_error {:error,
-                           {:missing_optional_package, :refract_c,
-                            "add {:refract_c, ...} to your deps to compile C eBPF sources"}}
+                            {:missing_optional_package, :refract_c,
+                             "add {:refract_c, ...} to your deps to compile C eBPF sources"}}
 
   defmacro __using__(opts \\ []) do
     quote do

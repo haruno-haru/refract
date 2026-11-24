@@ -50,7 +50,9 @@ defmodule RefractCTest do
   end
 
   test "Refract core dynamically discovers and dispatches to Refract.Compiler.C" do
-    tmp_dir = Path.join(System.tmp_dir!(), "refract_interop_#{System.unique_integer([:positive])}")
+    tmp_dir =
+      Path.join(System.tmp_dir!(), "refract_interop_#{System.unique_integer([:positive])}")
+
     File.mkdir_p!(tmp_dir)
     on_exit(fn -> File.rm_rf(tmp_dir) end)
 
