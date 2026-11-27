@@ -395,13 +395,22 @@ defmodule Refract.Compiler.C do
     cflags = Keyword.get(opts, :cflags, [])
     extra_flags = Keyword.get(opts, :extra_flags, [])
 
-    include_dirs =
-      ([vmlinux_dir] ++ extra_includes ++ cpath_dirs() ++ multiarch_include_dirs())
+    user_include_dirs =
+      (extra_includes ++ cpath_dirs())
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
       |> Enum.filter(&File.dir?/1)
 
-    include_args = Enum.flat_map(include_dirs, fn dir -> ["-I", dir] end)
+    system_include_dirs =
+      ([vmlinux_dir] ++ multiarch_include_dirs())
+      |> Enum.reject(&is_nil/1)
+      |> Enum.reject(&(&1 in user_include_dirs))
+      |> Enum.uniq()
+      |> Enum.filter(&File.dir?/1)
+
+    include_args =
+      Enum.flat_map(user_include_dirs, fn dir -> ["-I", dir] end) ++
+        Enum.flat_map(system_include_dirs, fn dir -> ["-isystem", dir] end)
 
     [
       opt_level,

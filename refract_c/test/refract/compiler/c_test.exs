@@ -51,6 +51,38 @@ defmodule Refract.Compiler.CTest do
 
         assert status != 0
         assert is_binary(diag) and byte_size(diag) > 0
+
+        vmlinux_dir =
+          Path.join(System.tmp_dir!(), "refract_vml_#{System.unique_integer([:positive])}")
+
+        File.mkdir_p!(vmlinux_dir)
+        on_exit(fn -> File.rm_rf(vmlinux_dir) end)
+
+        File.write!(
+          Path.join(vmlinux_dir, "vmlinux.h"),
+          "struct wrapper { struct forward_only; int x; };\n"
+        )
+
+        vmlinux_src = """
+        #include "vmlinux.h"
+        __attribute__((section("xdp"), used))
+        int xdp_with_vmlinux(void *ctx) {
+            (void)ctx;
+            return 2;
+        }
+        char LICENSE[] __attribute__((section("license"), used)) = "GPL";
+        """
+
+        assert {:ok, elf_vmlinux} =
+                 C.compile(vmlinux_src,
+                   vmlinux: true,
+                   vmlinux_dir: vmlinux_dir,
+                   bpftool: nil,
+                   cflags: ["-Werror"]
+                 )
+
+        assert <<0x7F, "ELF", 2, 1, 1, 0, _::64, 1::little-16, 247::little-16, _::binary>> =
+                 elf_vmlinux
     end
   end
 end
