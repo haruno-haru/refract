@@ -47,6 +47,8 @@ jobs:
 
       - name: Compile, Test, Docs, and Package (refract)
         working-directory: refract
+        env:
+          CFLAGS: -Werror
         run: |
           mix deps.get
           mix format --check-formatted

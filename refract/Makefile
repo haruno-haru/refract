@@ -15,7 +15,7 @@ ifeq ($(strip $(PKG_LIBS)),)
 PKG_LIBS := -lbpf
 endif
 
-CFLAGS_COMMON := -std=c11 -O2 -fPIC -Wall -Wextra -Werror -I$(ERL_INCLUDE_DIR) $(PKG_CFLAGS)
+CFLAGS_COMMON := -std=c11 -O2 -fPIC -Wall -Wextra -I$(ERL_INCLUDE_DIR) $(PKG_CFLAGS)
 LDFLAGS_COMMON := -shared $(PKG_LIBS)
 
 all: $(TARGET)

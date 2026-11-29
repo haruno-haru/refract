@@ -2,7 +2,7 @@
 
 [![Hex.pm](https://img.shields.io/hexpm/v/refract_c.svg?style=flat&color=blue)](https://hex.pm/packages/refract_c)
 
-Optional C CO-RE compiler companion for [refract](../refract/README.md).
+Optional C CO-RE compiler companion for [refract](https://hexdocs.pm/refract).
 
 - Inline C blocks (`use RefractC`, `~BPFC`) with exact `#line` Elixir error mapping
 - Typed `.rodata`, `.data`, and `.bss` globals via `global/3`

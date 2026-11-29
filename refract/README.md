@@ -112,7 +112,7 @@ res.action
 ```
 
 - For strict allowlists, declare `allowlist :allowed_domains, type: :lpm_domain` and pass `mode: :allowlist, ech_action: :drop, split_action: :drop`.
-- For 64-extension `bpf_iter_num`, IPv6, VLAN, and optional TPROXY punt, use `RefractC.Plugs.TLSSNI` in [refract_c](../refract_c/README.md).
+- For 64-extension `bpf_iter_num`, IPv6, VLAN, and optional TPROXY punt, use `RefractC.Plugs.TLSSNI` in [refract_c](https://hexdocs.pm/refract_c).
 
 ## 4. Multi-Hook NIC Policy, Hot-Swap, and Live Debug
 
