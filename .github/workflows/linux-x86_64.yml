@@ -49,18 +49,23 @@ jobs:
         working-directory: refract
         env:
           CFLAGS: -Werror
+          REFRACT_BUILD: "1"
         run: |
           mix deps.get
           mix format --check-formatted
           mix compile --warnings-as-errors
           mix test
+          MIX_ENV=prod CC_PRECOMPILER_PRECOMPILE_ONLY_LOCAL=true ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache" mix elixir_make.precompile
+          ls -lh cache/*.tar.gz cache/*.sha256 checksum.exs
           MIX_ENV=docs mix deps.get
           MIX_ENV=docs mix docs --warnings-as-errors
           mix hex.build
-          rm -f refract-*.tar
+          rm -rf cache checksum.exs refract-*.tar
 
       - name: Compile, Test, Docs, and Package (refract_c)
         working-directory: refract_c
+        env:
+          REFRACT_BUILD: "1"
         run: |
           mix deps.get
           mix format --check-formatted

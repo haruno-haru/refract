@@ -230,7 +230,8 @@ end
 ## Requirements
 
 - Elixir >= 1.17 and Erlang/OTP >= 27
-- Linux runtime (NIF): kernel >= 5.10 (6.6+ for TCX), libbpf >= 1.4 (`libbpf-dev`), `libelf-dev`, `zlib1g-dev`, and a C11 compiler (`cc`)
+- Linux runtime (NIF): kernel >= 5.10 (6.6+ for TCX); precompiled NIF binaries (with `libbpf 1.5.0` statically linked) are downloaded automatically via `elixir_make` for `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-linux-musl`, and `aarch64-linux-musl` (only `libelf` and `zlib` shared libraries are needed at runtime)
+- Building the NIF from source (`REFRACT_BUILD=1` or unlisted Linux targets): `libbpf-dev` (>= 1.4), `libelf-dev`, `zlib1g-dev`, and a C11 compiler (`cc`)
 - macOS: skips the Linux NIF automatically and runs the compiler, simulator, and unit tests natively
 
 ## Building and Testing
