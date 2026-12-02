@@ -49,7 +49,7 @@ jobs:
             BUILD_STATIC_ONLY=1 \
             CFLAGS="-O2 -fPIC" \
             PREFIX=/tmp/libbpf-static \
-            install_headers install_lib
+            install
           ls -lh /tmp/libbpf-static/lib*/libbpf.a
 
       - name: Install OTP and Elixir
@@ -127,8 +127,7 @@ jobs:
           apk add --no-cache \
             bash build-base ca-certificates curl git pkgconf \
             elfutils-dev zlib-dev linux-headers \
-            elixir erlang erlang-dev erlang-crypto erlang-inets \
-            erlang-ssl erlang-public-key erlang-parsetools erlang-tools
+            elixir erlang erlang-dev
 
       - uses: actions/checkout@v7
 
@@ -141,7 +140,7 @@ jobs:
             BUILD_STATIC_ONLY=1 \
             CFLAGS="-O2 -fPIC" \
             PREFIX=/tmp/libbpf-static \
-            install_headers install_lib
+            install
           ls -lh /tmp/libbpf-static/lib*/libbpf.a
 
       - name: Precompile and verify NIF (${{ matrix.target }})
