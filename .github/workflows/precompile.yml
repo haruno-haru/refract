@@ -50,6 +50,8 @@ jobs:
             CFLAGS="-O2 -fPIC" \
             PREFIX=/tmp/libbpf-static \
             install
+          mkdir -p /tmp/libbpf-static/include/linux
+          cp -r "/tmp/libbpf-${LIBBPF_VERSION}/include/uapi/linux/." /tmp/libbpf-static/include/linux/
           ls -lh /tmp/libbpf-static/lib*/libbpf.a
 
       - name: Install OTP and Elixir
@@ -107,11 +109,10 @@ jobs:
   linux_musl:
     name: Precompile ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    container: alpine:3.21
     env:
-      MIX_ENV: prod
       LIBBPF_VERSION: "1.5.0"
       LIBBPF_SHA256: "53492aff6dd47e4da04ef5e672d753b9743848bdb38e9d90eafbe190b7983c44"
+      TARGET_TRIPLET: ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
@@ -122,56 +123,63 @@ jobs:
             runner: ubuntu-24.04-arm
 
     steps:
-      - name: Install build dependencies, OTP, and Elixir
-        run: |
-          apk add --no-cache \
-            bash build-base ca-certificates curl git pkgconf \
-            elfutils-dev zlib-dev linux-headers \
-            elixir erlang erlang-dev
-
       - uses: actions/checkout@v7
 
-      - name: Build static libbpf ${{ env.LIBBPF_VERSION }}
+      - name: Precompile and verify NIF in Alpine 3.21 (${{ matrix.target }})
         run: |
-          curl -fsSL "https://github.com/libbpf/libbpf/archive/refs/tags/v${LIBBPF_VERSION}.tar.gz" -o /tmp/libbpf.tar.gz
-          echo "${LIBBPF_SHA256}  /tmp/libbpf.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/libbpf.tar.gz -C /tmp
-          make -C "/tmp/libbpf-${LIBBPF_VERSION}/src" -j"$(nproc)" \
-            BUILD_STATIC_ONLY=1 \
-            CFLAGS="-O2 -fPIC" \
-            PREFIX=/tmp/libbpf-static \
-            install
-          ls -lh /tmp/libbpf-static/lib*/libbpf.a
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e MIX_ENV=prod \
+            -e LIBBPF_VERSION="${LIBBPF_VERSION}" \
+            -e LIBBPF_SHA256="${LIBBPF_SHA256}" \
+            -e TARGET_TRIPLET="${TARGET_TRIPLET}" \
+            -e CC_PRECOMPILER_PRECOMPILE_ONLY_LOCAL=true \
+            -e LIBBPF_STATIC_DIR=/tmp/libbpf-static \
+            -e CFLAGS=-Werror \
+            alpine:3.21 sh -ec '
+              apk add --no-cache \
+                bash build-base ca-certificates curl git pkgconf \
+                elfutils-dev zlib-dev linux-headers \
+                elixir erlang erlang-dev
 
-      - name: Precompile and verify NIF (${{ matrix.target }})
-        working-directory: refract
-        env:
-          CC_PRECOMPILER_PRECOMPILE_ONLY_LOCAL: "true"
-          LIBBPF_STATIC_DIR: /tmp/libbpf-static
-          CFLAGS: -Werror
-        run: |
-          export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
-          mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
+              curl -fsSL "https://github.com/libbpf/libbpf/archive/refs/tags/v${LIBBPF_VERSION}.tar.gz" -o /tmp/libbpf.tar.gz
+              echo "${LIBBPF_SHA256}  /tmp/libbpf.tar.gz" | sha256sum -c -
+              tar -xzf /tmp/libbpf.tar.gz -C /tmp
+              make -C "/tmp/libbpf-${LIBBPF_VERSION}/src" -j"$(nproc)" \
+                BUILD_STATIC_ONLY=1 \
+                CFLAGS="-O2 -fPIC" \
+                PREFIX=/tmp/libbpf-static \
+                install
+              mkdir -p /tmp/libbpf-static/include/linux
+              cp -r "/tmp/libbpf-${LIBBPF_VERSION}/include/uapi/linux/." /tmp/libbpf-static/include/linux/
+              ls -lh /tmp/libbpf-static/lib*/libbpf.a
 
-          elixir --version
-          mix local.hex --force
-          mix local.rebar --force
-          mix deps.get
-          mix elixir_make.precompile
+              cd /work/refract
+              export ELIXIR_MAKE_CACHE_DIR=/work/refract/cache
+              mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
 
-          ls -lh "${ELIXIR_MAKE_CACHE_DIR}"
-          tarball="$(ls "${ELIXIR_MAKE_CACHE_DIR}"/refract-nif-*-${{ matrix.target }}-*.tar.gz)"
-          mkdir -p /tmp/verify_nif
-          tar -xzf "${tarball}" -C /tmp/verify_nif
-          ldd /tmp/verify_nif/refract_nif.so
-          if ldd /tmp/verify_nif/refract_nif.so | grep -q libbpf; then
-            echo "ERROR: libbpf should be statically linked"
-            exit 1
-          fi
+              elixir --version
+              mix local.hex --force
+              mix local.rebar --force
+              mix deps.get
+              mix elixir_make.precompile
 
-          rm -rf _build/prod/lib/refract
-          mix compile
-          mix run --no-compile -e '{:ok, n} = Refract.Map.num_possible_cpus(); IO.puts("verified precompiled NIF: cpus=#{n}")'
+              ls -lh "${ELIXIR_MAKE_CACHE_DIR}"
+              tarball="$(ls "${ELIXIR_MAKE_CACHE_DIR}"/refract-nif-*-"${TARGET_TRIPLET}"-*.tar.gz)"
+              mkdir -p /tmp/verify_nif
+              tar -xzf "${tarball}" -C /tmp/verify_nif
+              ldd /tmp/verify_nif/refract_nif.so
+              if ldd /tmp/verify_nif/refract_nif.so | grep -q libbpf; then
+                echo "ERROR: libbpf should be statically linked"
+                exit 1
+              fi
+
+              rm -rf _build/prod/lib/refract
+              mix compile
+              mix run --no-compile -e "{:ok, n} = Refract.Map.num_possible_cpus(); IO.puts(\"verified precompiled NIF: cpus=#{n}\")"
+              chmod -R a+rX "${ELIXIR_MAKE_CACHE_DIR}"
+            '
 
       - name: Upload artefact
         uses: actions/upload-artifact@v4
