@@ -80,8 +80,8 @@ jobs:
           tarball="$(ls "${ELIXIR_MAKE_CACHE_DIR}"/refract-nif-*-${{ matrix.target }}-*.tar.gz)"
           mkdir -p /tmp/verify_nif
           tar -xzf "${tarball}" -C /tmp/verify_nif
-          ldd /tmp/verify_nif/refract_nif.so
-          if ldd /tmp/verify_nif/refract_nif.so | grep -q libbpf; then
+          readelf -d /tmp/verify_nif/refract_nif.so | grep NEEDED
+          if readelf -d /tmp/verify_nif/refract_nif.so | grep -q libbpf; then
             echo "ERROR: libbpf should be statically linked"
             exit 1
           fi
@@ -169,8 +169,8 @@ jobs:
               tarball="$(ls "${ELIXIR_MAKE_CACHE_DIR}"/refract-nif-*-"${TARGET_TRIPLET}"-*.tar.gz)"
               mkdir -p /tmp/verify_nif
               tar -xzf "${tarball}" -C /tmp/verify_nif
-              ldd /tmp/verify_nif/refract_nif.so
-              if ldd /tmp/verify_nif/refract_nif.so | grep -q libbpf; then
+              readelf -d /tmp/verify_nif/refract_nif.so | grep NEEDED
+              if readelf -d /tmp/verify_nif/refract_nif.so | grep -q libbpf; then
                 echo "ERROR: libbpf should be statically linked"
                 exit 1
               fi
