@@ -53,6 +53,8 @@ jobs:
 
       - name: Compile and Test (refract_c)
         working-directory: refract_c
+        env:
+          REFRACT_PATH: ../refract
         run: |
           export OTP_MAIN_VER="${OTP_VERSION%%.*}"
           export PATH="$(brew --prefix llvm)/bin:$HOME/.elixir-install/installs/otp/${OTP_VERSION}/bin:$HOME/.elixir-install/installs/elixir/${ELIXIR_VERSION}-otp-${OTP_MAIN_VER}/bin:$PATH"

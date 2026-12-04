@@ -155,8 +155,8 @@ cd refract
 mix compile --warnings-as-errors
 mix test
 
-# Optional C CO-RE companion package (macOS or Linux)
+# Optional C CO-RE companion package against local checkout (macOS or Linux)
 cd ../refract_c
-mix compile --warnings-as-errors
-mix test
+REFRACT_PATH=../refract mix compile --warnings-as-errors
+REFRACT_PATH=../refract mix test
 ```

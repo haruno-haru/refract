@@ -192,6 +192,6 @@ end
 ## Building and Testing
 
 ```sh
-mix compile --warnings-as-errors
-mix test
+REFRACT_PATH=../refract mix compile --warnings-as-errors
+REFRACT_PATH=../refract mix test
 ```

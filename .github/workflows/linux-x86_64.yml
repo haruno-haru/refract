@@ -66,6 +66,7 @@ jobs:
         working-directory: refract_c
         env:
           REFRACT_BUILD: "1"
+          REFRACT_PATH: ../refract
         run: |
           mix deps.get
           mix format --check-formatted
@@ -73,7 +74,7 @@ jobs:
           mix test
           MIX_ENV=docs mix deps.get
           MIX_ENV=docs mix docs --warnings-as-errors
-          HEX_BUILD=1 mix hex.build
+          env -u REFRACT_PATH mix hex.build
           rm -f refract_c-*.tar
 
       - name: Cache the dialyzer PLT
@@ -87,8 +88,13 @@ jobs:
 
       - name: Dialyzer (refract)
         working-directory: refract
+        env:
+          REFRACT_BUILD: "1"
         run: mix dialyzer --format short
 
       - name: Dialyzer (refract_c)
         working-directory: refract_c
+        env:
+          REFRACT_BUILD: "1"
+          REFRACT_PATH: ../refract
         run: mix dialyzer --format short

@@ -27,19 +27,12 @@ defmodule RefractC.MixProject do
     ]
   end
 
-  # Set REFRACT_PATH to develop against a custom checkout of refract, or set
-  # HEX_BUILD=1 when building/publishing the Hex package tarball.
+  # Set REFRACT_PATH to develop against a local checkout of refract rather
+  # than the published Hex package.
   defp refract_dep do
     case System.get_env("REFRACT_PATH") do
-      nil ->
-        if File.dir?("../refract") and System.get_env("HEX_BUILD") != "1" do
-          {:refract, path: "../refract"}
-        else
-          {:refract, "~> 0.1.0"}
-        end
-
-      path ->
-        {:refract, path: path, override: true}
+      nil -> {:refract, "~> 0.1.0"}
+      path -> {:refract, path: path, override: true}
     end
   end
 
